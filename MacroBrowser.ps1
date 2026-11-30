@@ -85,7 +85,7 @@ $header.BackColor = '#153E39'
 $title = New-Control Label '매크로 브라우저' 24 18 400 40 $header
 $title.Font = New-Object Drawing.Font('Malgun Gothic', 18, [Drawing.FontStyle]::Bold)
 $title.ForeColor = 'White'
-$private = New-Control Button '새 시크릿 창' 560 19 136 35 $header
+$private = New-Control Button '시작 화면 열기' 560 19 136 35 $header
 Style-Button $private '#28564F' 'White'
 $addressBox = New-Control TextBox '' 24 78 531 29 $header
 $addressBox.AccessibleName = '웹 주소'
@@ -410,15 +410,87 @@ Style-Button $paletteButton '#DCE7E2' '#214A40'
 $paletteButton.Add_Click({ Open-Palette })
 
 $add.Add_Click({ Edit-Macro -1 })
-$private.Add_Click({ Open-Private @() })
+function Open-Home {
+    try {
+        if (-not $chrome) { throw 'Chrome을 찾을 수 없습니다.' }
+        $homeDir = Join-Path $folder 'StartPage'
+        [void][IO.Directory]::CreateDirectory($homeDir)
+        $startPage = Join-Path $homeDir 'index.html'
+        $html = @'
+<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>나의 시작 화면</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf3ed;color:#173e35;font:16px "Malgun Gothic",system-ui,sans-serif}main{max-width:1000px;margin:6vh auto;padding:20px}header{background:linear-gradient(105deg,#103d38,#286954);color:white;padding:32px;border-radius:18px;display:flex;align-items:center;justify-content:space-between;gap:22px;flex-wrap:wrap}time{display:block;font:600 clamp(42px,7vw,76px)/1.1 system-ui;font-variant-numeric:tabular-nums}small{color:#527268}header small{color:#c8e5d6}h1,h2,p{margin:0 0 10px}h1,h2{font-size:20px}article{padding:24px;background:white;border-radius:15px}section{display:grid;grid-template-columns:minmax(250px,1fr) 1.8fr;gap:16px;margin-top:16px}a{color:inherit;text-decoration:none}a:hover{text-decoration:underline}nav{display:flex;align-items:center;justify-content:space-between}button{background:#edf4ef;color:#174f3d;border:0;border-radius:8px;padding:7px 12px;cursor:pointer}#grid{display:grid;grid-template-columns:repeat(7,1fr);text-align:center;gap:3px}#grid span{padding:5px 1px}.today{background:#17644d;color:white;border-radius:6px}ul{padding:0;list-style:none;margin:10px 0}li{padding:8px 0;border-bottom:1px solid #e6eee7}.chips{display:flex;flex-wrap:wrap;gap:6px}.chips a{background:white;padding:5px 10px;border-radius:7px;font-size:14px}.chips:not(:empty){margin-top:16px}@media(max-width:680px){section{grid-template-columns:1fr}main{margin:0}}
+</style>
+<main><header><div><small>한국 시간</small><time id="clock"></time><div id="dateText"></div></div><div><h1>울주군 웅촌 날씨</h1><p id="weather">날씨를 불러오는 중…</p><small id="weatherTime"></small> <small><a href="https://open-meteo.com/">Open-Meteo</a></small></div></header>
+<div class="chips" id="links"></div>
+<section><article><nav><button id="prev" aria-label="이전 달">‹</button><h2 id="month"></h2><button id="next" aria-label="다음 달">›</button></nav><div id="grid"></div></article><article><h2><a href="https://www.yna.co.kr/">연합뉴스 최신기사</a></h2><small id="newsTime">기사를 불러오는 중…</small><ul id="headlines"></ul></article></section></main>
+<script>
+const el=id=>document.getElementById(id),kst=new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});let offset=0,last='';
+function tick(){const now=new Date(),d=new Date(+now+9*3600000),y=d.getUTCFullYear(),m=d.getUTCMonth(),n=d.getUTCDate();el('clock').textContent=kst.format(now);el('dateText').textContent=now.toLocaleDateString('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'full'});const key=[y,m,n,offset].join('/');if(last===key)return;last=key;const first=new Date(Date.UTC(y,m+offset,1)),days=new Date(Date.UTC(y,m+offset+1,0)).getUTCDate();el('month').textContent=first.getUTCFullYear()+'년 '+(first.getUTCMonth()+1)+'월';const g=el('grid');g.replaceChildren();function cell(t,active){const s=document.createElement('span');s.textContent=t;if(active)s.className='today';g.append(s)}for(const w of '일월화수목금토')cell(w);for(let i=0;i<first.getUTCDay();i++)cell('');for(let i=1;i<=days;i++)cell(i,offset===0&&i===n)}
+el('prev').onclick=()=>{offset--;tick()};el('next').onclick=()=>{offset++;tick()};tick();setInterval(tick,1000);
+async function forecast(){try{const r=await fetch('https://api.open-meteo.com/v1/forecast?latitude=35.46&longitude=129.21&current=temperature_2m,weather_code&daily=temperature_2m_min,temperature_2m_max&forecast_days=1&timezone=Asia%2FSeoul',{signal:AbortSignal.timeout(12000)});if(!r.ok)throw Error();const {current:c,daily:d}=await r.json(),v=c.weather_code;const sky=v===0?'맑음':v<=2?'구름 조금':v===3?'흐림':v<=48?'안개':v<=57?'이슬비':v<=67?'비':v<=77?'눈':v<=82?'소나기':v<=86?'눈 소나기':'뇌우';el('weather').textContent=sky+' · '+c.temperature_2m+'°C　최저 '+d.temperature_2m_min[0]+'° / 최고 '+d.temperature_2m_max[0]+'°';el('weatherTime').textContent=c.time.replace('T',' ')+' 기준'}catch{el('weatherTime').textContent='날씨 갱신 실패';if(el('weather').textContent.includes('불러오는'))el('weather').textContent='날씨를 가져올 수 없습니다.'}}
+forecast();setInterval(forecast,900000);
+function anchor(name,url){try{const u=new URL(url);if(!['https:','http:'].includes(u.protocol))return null;const a=document.createElement('a');a.href=u.href;a.textContent=name;return a}catch{return null}}
+function showNews(data){el('newsTime').textContent=data.time+' 갱신';el('headlines').replaceChildren();for(const x of data.items){const a=anchor(x.name,x.url);if(!a)continue;const li=document.createElement('li');li.append(a);el('headlines').append(li)}}
+function readNews(){const s=document.createElement('script');s.src='headlines.js?t='+Date.now();s.onload=()=>s.remove();s.onerror=()=>{el('newsTime').textContent='뉴스를 기다리는 중 · 제목을 누르면 연합뉴스로 이동합니다.';s.remove()};document.head.append(s)}
+readNews();setInterval(readNews,15000);
+</script><script src="shortcuts.js"></script></html>
+
+'@
+        [IO.File]::WriteAllText($startPage,$html)
+        $links = @(foreach ($entry in $macros) {
+            foreach ($url in $entry.Urls) {
+                $label = $entry.Name
+                if ($entry.Urls.Count -gt 1) { $label += ' · '+([Uri]$url).Host }
+                @{name=$label;url=$url}
+            }
+        })
+        $json = ConvertTo-Json -Compress -InputObject $links
+        [IO.File]::WriteAllText((Join-Path $homeDir 'shortcuts.js'),"for(const x of $json){const a=anchor(x.name,x.url);if(a)el('links').append(a);}")
+        Start-NewsRefresh
+        Start-Process -FilePath $chrome -ArgumentList ('--incognito --new-window "'+([Uri]$startPage).AbsoluteUri+'"')
+    } catch { Show-Error $_.Exception.Message }
+}
+function Start-NewsRefresh {
+    if ($script:newsJob) {
+        if ($script:newsJob.State -in @('Running','NotStarted')) { return }
+        Remove-Job $script:newsJob -Force
+    }
+    $dest = Join-Path (Join-Path $folder 'StartPage') 'headlines.js'
+    $script:newsJob = Start-Job -ArgumentList $dest -ScriptBlock {
+        param($dest)
+        $ErrorActionPreference='Stop'
+        [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+        $wc=New-Object Net.WebClient
+        $wc.Encoding=[Text.Encoding]::UTF8
+        try { $xml=New-Object Xml.XmlDocument; $xml.XmlResolver=$null; $xml.LoadXml($wc.DownloadString('https://www.yna.co.kr/rss/news.xml')) } finally { $wc.Dispose() }
+        $items=@(foreach ($node in ($xml.SelectNodes('/rss/channel/item') | Select-Object -First 6)) {
+            $url=$node.SelectSingleNode('link').InnerText
+            if ($url -match '^https?://([a-z0-9-]+\.)*yna\.co\.kr/') { @{name=$node.SelectSingleNode('title').InnerText;url=$url} }
+        })
+        if (!$items.Count) {return}
+        $data=@{time=[DateTime]::UtcNow.AddHours(9).ToString('MM-dd HH:mm');items=$items} | ConvertTo-Json -Depth 4 -Compress
+        $tmp=$dest+'.'+[Guid]::NewGuid()+'.tmp'
+        try {
+            [IO.File]::WriteAllText($tmp,"showNews($data);")
+            if ([IO.File]::Exists($dest)) {[IO.File]::Replace($tmp,$dest,"$dest.bak")} else {[IO.File]::Move($tmp,$dest)}
+        } finally {if ([IO.File]::Exists($tmp)) {[IO.File]::Delete($tmp)}}
+    }
+}
+$newsTimer = New-Object Windows.Forms.Timer
+$newsTimer.Interval=600000
+$newsTimer.Add_Tick({Start-NewsRefresh})
+$form.Add_FormClosed({$newsTimer.Dispose(); if ($script:newsJob) {Remove-Job $script:newsJob -Force}})
+
+$private.Add_Click({ Open-Home })
 $open.Add_Click({ if ($addressBox.Text.Trim()) { Open-Private @($addressBox.Text) } })
 $form.AcceptButton = $open
 Render-Macros
-$installedVersion = [version]'1.4.0'
+$installedVersion = [version]'1.5.0'
 $appPath = $PSCommandPath
 $baseUrl = 'https://raw.githubusercontent.com/jsanghwan-rgb/personal-macro-browser/main'
 $updateButton = New-Control Button '업데이트 확인' 552 522 144 35 $form
-$status = New-Control Label '버전 1.4.0' 24 526 518 48 $form
+$status = New-Control Label '버전 1.5.0' 24 526 518 48 $form
 $form.ClientSize = New-Object Drawing.Size(720, 579)
 
 Style-Button $updateButton '#DCE7E2' '#214A40'
@@ -452,7 +524,7 @@ function Check-Update {
     }
 }
 $updateButton.Add_Click({ Check-Update })
-$form.Add_Shown({ Check-Update })
+$form.Add_Shown({ Open-Home; $newsTimer.Start(); Check-Update })
 
 [void]$form.ShowDialog()
 $form.Dispose()
