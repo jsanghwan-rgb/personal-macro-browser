@@ -223,16 +223,173 @@ function Render-Macros {
     }
 }
 
+Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
+using System;
+using System.Windows.Forms;
+using System.Runtime.InteropServices;
+public class PhrasePalette : Form {
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams {
+        get { var cp = base.CreateParams; cp.ExStyle |= 0x08000000; return cp; }
+    }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x21) { m.Result = (IntPtr)3; return; }
+        base.WndProc(ref m);
+    }
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+}
+'@
+$phraseFile = Join-Path $folder 'phrases.json'
+$phrases = @()
+$phraseWindow = $null
+
+function Save-Phrases($next) {
+    [void][IO.Directory]::CreateDirectory($folder)
+    $tmp = Join-Path $folder ([Guid]::NewGuid().ToString()+'.tmp')
+    try {
+        [IO.File]::WriteAllText($tmp,(ConvertTo-Json -InputObject @($next) -Depth 3))
+        if ([IO.File]::Exists($phraseFile)) { [IO.File]::Replace($tmp,$phraseFile,"$phraseFile.bak") }
+        else { [IO.File]::Move($tmp,$phraseFile) }
+        $script:phrases = @($next)
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+
+function Edit-Phrase([int]$index) {
+    $editor = New-Object Windows.Forms.Form
+    $editor.Text = '입력 문구 편집'
+    $editor.Font = $form.Font
+    $editor.ClientSize = New-Object Drawing.Size(440,320)
+    $editor.StartPosition = 'CenterParent'
+    $editor.FormBorderStyle = 'FixedDialog'
+    $editor.TopMost = $true
+    [void](New-Control Label '버튼 이름' 18 15 400 25 $editor)
+    $labelBox = New-Control TextBox '' 18 42 404 28 $editor
+    [void](New-Control Label '입력할 문구' 18 86 400 25 $editor)
+    $bodyBox = New-Control TextBox '' 18 114 404 133 $editor
+    $bodyBox.Multiline = $true
+    $bodyBox.ScrollBars = 'Vertical'
+    $bodyBox.AcceptsReturn = $true
+    if ($index -ge 0) {
+        $labelBox.Text = $phrases[$index].Name
+        $bodyBox.Text = $phrases[$index].Text
+    }
+    $savePhrase = New-Control Button '저장' 324 266 98 36 $editor
+    Style-Button $savePhrase '#186751' 'White'
+    $savePhrase.DialogResult = 'OK'
+    $cancelPhrase = New-Control Button '취소' 213 266 98 36 $editor
+    $cancelPhrase.DialogResult = 'Cancel'
+    $editor.CancelButton = $cancelPhrase
+    try {
+        while ($editor.ShowDialog($phraseWindow) -eq 'OK') {
+            if (-not $labelBox.Text.Trim() -or -not $bodyBox.Text.Length) {
+                [void][Windows.Forms.MessageBox]::Show($phraseWindow,'이름과 문구를 모두 입력하세요.')
+                continue
+            }
+            $next = @($phrases)
+            $item = [pscustomobject]@{ Name=$labelBox.Text.Trim(); Text=$bodyBox.Text }
+            if ($index -lt 0) { $next += $item } else { $next[$index] = $item }
+            Save-Phrases $next
+            Render-Phrases
+            break
+        }
+    } catch { [void][Windows.Forms.MessageBox]::Show($phraseWindow,$_.Exception.Message) }
+    finally { $editor.Dispose() }
+}
+
+function Render-Phrases {
+    foreach ($old in @($phraseList.Controls)) {
+        if ($old.ContextMenuStrip) { $old.ContextMenuStrip.Dispose() }
+        $old.Dispose()
+    }
+    for ($i=0; $i -lt $phrases.Count; $i++) {
+        # Labels support clicks without asking Windows for keyboard focus.
+        $tile = New-Control Label $phrases[$i].Name 0 0 263 42 $phraseList
+        $tile.TextAlign = 'MiddleLeft'
+        $tile.Padding = New-Object Windows.Forms.Padding(12,0,6,0)
+        $tile.AutoEllipsis = $true
+        $tile.UseMnemonic = $false
+        $tile.BackColor = 'White'
+        $tile.ForeColor = '#163C38'
+        $tile.Cursor = 'Hand'
+        $tile.Tag = $i
+        $tile.Add_MouseClick({
+            param($sender,$e)
+            if ($e.Button -ne 'Left') { return }
+            try {
+                $target = [PhrasePalette]::GetForegroundWindow()
+                if ($target -eq [IntPtr]::Zero -or $target -eq $phraseWindow.Handle) { throw '먼저 입력할 칸을 클릭하세요.' }
+                $data = New-Object Windows.Forms.DataObject
+                $data.SetText([string]$phrases[$sender.Tag].Text,[Windows.Forms.TextDataFormat]::UnicodeText)
+                [Windows.Forms.Clipboard]::SetDataObject($data,$true,5,30)
+                if ([PhrasePalette]::GetForegroundWindow() -ne $target) { throw '입력할 칸을 다시 선택하세요.' }
+                [Windows.Forms.SendKeys]::SendWait('^v')
+                $phraseStatus.Text = '붙여넣기 요청 · '+$sender.Text
+            } catch { $phraseStatus.Text = $_.Exception.Message }
+        })
+        $menu = New-Object Windows.Forms.ContextMenuStrip
+        $editItem=$menu.Items.Add('수정')
+        $editItem.Tag=$i
+        $editItem.Add_Click({param($sender,$e) Edit-Phrase $sender.Tag})
+        $deleteItem=$menu.Items.Add('삭제')
+        $deleteItem.Tag=$i
+        $deleteItem.Add_Click({
+            param($sender,$e)
+            $index=$sender.Tag
+            if ([Windows.Forms.MessageBox]::Show($phraseWindow,'이 문구를 삭제할까요?','문구 삭제','YesNo') -eq 'Yes') {
+                try {
+                    $next=@(for ($j=0;$j -lt $phrases.Count;$j++) {if ($j -ne $index) {$phrases[$j]}})
+                    Save-Phrases $next
+                    Render-Phrases
+                } catch { $phraseStatus.Text=$_.Exception.Message }
+            }
+        })
+        $tile.ContextMenuStrip=$menu
+    }
+}
+function Open-Palette {
+    if ($phraseWindow -and -not $phraseWindow.IsDisposed) { $phraseWindow.Show(); return }
+    try {
+        if ([IO.File]::Exists($phraseFile)) {
+            $items = ConvertFrom-Json ([IO.File]::ReadAllText($phraseFile))
+            $script:phrases = @($items | Where-Object { $_ })
+        }
+    } catch { Show-Error $_.Exception.Message; return }
+    $script:phraseWindow = New-Object PhrasePalette
+    $phraseWindow.Text = '자동 입력 팔레트'
+    $phraseWindow.Font = $form.Font
+    $phraseWindow.BackColor = '#F1F5F4'
+    $phraseWindow.ClientSize = New-Object Drawing.Size(310,425)
+    $phraseWindow.FormBorderStyle = 'FixedToolWindow'
+    $phraseWindow.TopMost = $true
+    $phraseWindow.ShowInTaskbar = $false
+    $phraseWindow.StartPosition = 'Manual'
+    $area = [Windows.Forms.Screen]::FromControl($form).WorkingArea
+    $phraseWindow.Location = New-Object Drawing.Point(([Math]::Max($area.Left,$area.Right-$phraseWindow.Width-18)),($area.Top+30))
+    $newPhrase = New-Control Button '+  문구 등록' 15 14 278 37 $phraseWindow
+    Style-Button $newPhrase '#186751' 'White'
+    $newPhrase.Add_Click({ Edit-Phrase -1 })
+    $script:phraseList = New-Control FlowLayoutPanel '' 12 65 286 295 $phraseWindow
+    $phraseList.AutoScroll = $true
+    $phraseList.WrapContents = $false
+    $phraseList.FlowDirection = 'TopDown'
+    $script:phraseStatus = New-Control Label '입력칸 선택 후 문구를 클릭하세요. 우클릭으로 수정·삭제할 수 있습니다.' 15 370 279 50 $phraseWindow
+    Render-Phrases
+    $phraseWindow.Show($form)
+}
+$paletteButton = New-Control Button '자동 입력 팔레트' 386 151 155 38 $form
+Style-Button $paletteButton '#DCE7E2' '#214A40'
+$paletteButton.Add_Click({ Open-Palette })
+
 $add.Add_Click({ Edit-Macro -1 })
 $private.Add_Click({ Open-Private @() })
 $open.Add_Click({ if ($addressBox.Text.Trim()) { Open-Private @($addressBox.Text) } })
 $form.AcceptButton = $open
 Render-Macros
-$installedVersion = [version]'1.2.0'
+$installedVersion = [version]'1.3.0'
 $appPath = $PSCommandPath
 $baseUrl = 'https://raw.githubusercontent.com/jsanghwan-rgb/personal-macro-browser/main'
 $updateButton = New-Control Button '업데이트 확인' 552 522 144 35 $form
-$status = New-Control Label '버전 1.2.0' 24 526 518 48 $form
+$status = New-Control Label '버전 1.3.0' 24 526 518 48 $form
 $form.ClientSize = New-Object Drawing.Size(720, 579)
 
 Style-Button $updateButton '#DCE7E2' '#214A40'
