@@ -81,8 +81,8 @@ function Edit-Phrase([int]$i){
 function Render-Favorites{
  $favPanel.Controls.Clear()
  for($i=0;$i -lt $macros.Count;$i++){
-  $idx=$i;$m=$macros[$idx];$b=New-Button ($m.Icon+'  '+$m.Name) $favPanel 0 0 125 36 'White' '#23483E';$b.Margin=New-Object Windows.Forms.Padding(2);$b.TextAlign='MiddleLeft';$b.AutoEllipsis=$true;$b.Tag=$idx;$b.Add_Click({Navigate $macros[$this.Tag].Urls[0]})
-  $menu=New-Object Windows.Forms.ContextMenuStrip;$e=$menu.Items.Add('수정');$e.Tag=$idx;$e.Add_Click({Edit-Macro $this.Tag});$r=$menu.Items.Add('삭제');$r.Tag=$idx;$r.Add_Click({$ix=$this.Tag;$script:macros=@(for($j=0;$j -lt $macros.Count;$j++){if($j-ne$ix){$macros[$j]}});Save-Json $macroFile $macros;Render-Favorites});$b.ContextMenuStrip=$menu
+  $idx=$i;$m=$macros[$idx];$b=New-Button ($m.Icon+'  '+$m.Name) $favPanel 0 0 125 36 'White' '#23483E';$b.Margin=New-Object Windows.Forms.Padding(2);$b.TextAlign='MiddleLeft';$b.AutoEllipsis=$true;$b.Tag=$idx;$b.Add_Click({param($sender,$e);Navigate $script:macros[$sender.Tag].Urls[0]})
+  $menu=New-Object Windows.Forms.ContextMenuStrip;$e=$menu.Items.Add('수정');$e.Tag=$idx;$e.Add_Click({param($sender,$e);Edit-Macro $sender.Tag});$r=$menu.Items.Add('삭제');$r.Tag=$idx;$r.Add_Click({param($sender,$e);$ix=$sender.Tag;$script:macros=@(for($j=0;$j -lt $macros.Count;$j++){if($j-ne$ix){$macros[$j]}});Save-Json $macroFile $macros;Render-Favorites});$b.ContextMenuStrip=$menu
  }
 }
 function Insert-Phrase($text){
@@ -94,14 +94,14 @@ function Render-Phrases{
  $phrasePanel.Controls.Clear();$q=$search.Text.Trim()
  for($i=0;$i -lt $phrases.Count;$i++){
   $idx=$i;$p=$phrases[$idx];if($q -and $p.Name.IndexOf($q,[StringComparison]::OrdinalIgnoreCase)-lt 0 -and $p.Text.IndexOf($q,[StringComparison]::OrdinalIgnoreCase)-lt 0){continue}
-  $b=New-Button $p.Name $phrasePanel 0 0 252 34 'White' '#23483E';$b.TextAlign='MiddleLeft';$b.AutoEllipsis=$true;$b.Tag=$idx;$b.Add_Click({Insert-Phrase $phrases[$this.Tag].Text})
-  $menu=New-Object Windows.Forms.ContextMenuStrip;$e=$menu.Items.Add('수정');$e.Tag=$idx;$e.Add_Click({Edit-Phrase $this.Tag});$r=$menu.Items.Add('삭제');$r.Tag=$idx;$r.Add_Click({$ix=$this.Tag;$script:phrases=@(for($j=0;$j -lt $phrases.Count;$j++){if($j-ne$ix){$phrases[$j]}});Save-Json $phraseFile $phrases;Render-Phrases});$b.ContextMenuStrip=$menu
+  $b=New-Button $p.Name $phrasePanel 0 0 252 34 'White' '#23483E';$b.TextAlign='MiddleLeft';$b.AutoEllipsis=$true;$b.Tag=$idx;$b.Add_Click({param($sender,$e);Insert-Phrase $script:phrases[$sender.Tag].Text})
+  $menu=New-Object Windows.Forms.ContextMenuStrip;$e=$menu.Items.Add('수정');$e.Tag=$idx;$e.Add_Click({param($sender,$e);Edit-Phrase $sender.Tag});$r=$menu.Items.Add('삭제');$r.Tag=$idx;$r.Add_Click({param($sender,$e);$ix=$sender.Tag;$script:phrases=@(for($j=0;$j -lt $phrases.Count;$j++){if($j-ne$ix){$phrases[$j]}});Save-Json $phraseFile $phrases;Render-Phrases});$b.ContextMenuStrip=$menu
  }
 }
 $addMacro.Add_Click({Edit-Macro -1});$addPhrase.Add_Click({Edit-Phrase -1});$search.Add_TextChanged({Render-Phrases})
-$web.NavigationCompleted.Add({$address.Text=$web.Source.ToString()})
-$web.CoreWebView2InitializationCompleted.Add({
- if($web.CoreWebView2){$web.CoreWebView2.Settings.AreDefaultContextMenusEnabled=$true;$web.CoreWebView2.WebMessageReceived.Add({param($sender,$args);$msg=$args.TryGetWebMessageAsString();if($msg -match '^https?://'){Navigate $msg}});$web.CoreWebView2.NavigateToString($script:homeHtml)}
+$web.add_NavigationCompleted({$address.Text=$web.Source.ToString()})
+$web.add_CoreWebView2InitializationCompleted({
+ if($web.CoreWebView2){$web.CoreWebView2.Settings.AreDefaultContextMenusEnabled=$true;$web.CoreWebView2.add_WebMessageReceived({param($sender,$args);$msg=$args.TryGetWebMessageAsString();if($msg -match '^https?://'){Navigate $msg}});$web.CoreWebView2.NavigateToString($script:homeHtml)}
 })
 $back.Add_Click({if($web.CoreWebView2 -and $web.CoreWebView2.CanGoBack){$web.CoreWebView2.GoBack()}})
 $forward.Add_Click({if($web.CoreWebView2 -and $web.CoreWebView2.CanGoForward){$web.CoreWebView2.GoForward()}})
@@ -115,7 +115,7 @@ function Check-Update {
  try {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $m=Invoke-RestMethod "$baseUrl/update.json" -TimeoutSec 10
-  if([version]$m.version -le [version]'2.0.0'){$update.Text='최신 버전';return}
+  if([version]$m.version -le [version]'2.1.0'){$update.Text='최신 버전';return}
   foreach($item in @(@('MacroBrowser.ps1',$m.appSha),@('home.html',$m.homeSha))){
    $dest=Join-Path $folder $item[0];$tmp=$dest+'.update'
    Invoke-WebRequest -UseBasicParsing "$baseUrl/$($item[0])" -OutFile $tmp -TimeoutSec 30
@@ -131,6 +131,14 @@ $update.Add_Click({Check-Update})
 
 $homePath=Join-Path $folder 'home.html'
 $script:homeHtml=[IO.File]::ReadAllText($homePath)
+try {
+ [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+ $client=New-Object Net.WebClient;$client.Encoding=[Text.Encoding]::UTF8
+ try {$xml=New-Object Xml.XmlDocument;$xml.XmlResolver=$null;$xml.LoadXml($client.DownloadString('https://www.yna.co.kr/rss/news.xml'))}finally{$client.Dispose()}
+ $items=@($xml.SelectNodes('/rss/channel/item')|Select-Object -First 6)
+ $list=foreach($item in $items){$url=$item.SelectSingleNode('link').InnerText;$name=$item.SelectSingleNode('title').InnerText;if($url -match '^https://([a-z0-9-]+\.)*yna\.co\.kr/'){ '<li><a href="'+[Security.SecurityElement]::Escape($url)+'">'+[Security.SecurityElement]::Escape($name)+'</a></li>' }}
+ if($list){$script:homeHtml=$script:homeHtml.Replace('<li><a href="https://www.yna.co.kr/">연합뉴스에서 최신 기사 보기 ↗</a></li>',$list -join '')}
+} catch {}
 Render-Favorites;Render-Phrases
 $options=New-Object Microsoft.Web.WebView2.Core.CoreWebView2EnvironmentOptions;$options.AdditionalBrowserArguments='--inprivate'
 $task=[Microsoft.Web.WebView2.Core.CoreWebView2Environment]::CreateAsync($null,$profile,$options)
