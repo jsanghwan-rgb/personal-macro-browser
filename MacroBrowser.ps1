@@ -108,18 +108,18 @@ function New-MacroImage($name, $choice) {
     $glyph = $first
     if ($choice -gt 0 -and $choice -lt $symbols.Count) { $glyph = $symbols[$choice] }
     $color = $palette[([int][char]$name[0]) % $palette.Count]
-    $bitmap = New-Object Drawing.Bitmap(54,54)
+    $bitmap = New-Object Drawing.Bitmap(19,19)
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
     $brush = New-Object Drawing.SolidBrush([Drawing.ColorTranslator]::FromHtml($color))
-    $font = New-Object Drawing.Font('Malgun Gothic',19,[Drawing.FontStyle]::Bold)
+    $font = New-Object Drawing.Font('Malgun Gothic',8,[Drawing.FontStyle]::Bold)
     $fmt = New-Object Drawing.StringFormat
     try {
         $graphics.SmoothingMode = 'AntiAlias'
         $graphics.TextRenderingHint = 'AntiAliasGridFit'
-        $graphics.FillEllipse($brush,1,1,52,52)
+        $graphics.FillEllipse($brush,0,0,18,18)
         $fmt.Alignment = 'Center'
         $fmt.LineAlignment = 'Center'
-        $bounds = New-Object Drawing.RectangleF(0,0,54,54)
+        $bounds = New-Object Drawing.RectangleF(0,0,19,19)
         $graphics.DrawString($glyph,$font,[Drawing.Brushes]::White,$bounds,$fmt)
     } finally { $fmt.Dispose(); $font.Dispose(); $brush.Dispose(); $graphics.Dispose() }
     return $bitmap
@@ -190,13 +190,16 @@ function Render-Macros {
         [void](New-Control Label '자주 쓰는 사이트를 매크로로 등록해 보세요.' 0 0 460 44 $panel)
     }
     for ($i = 0; $i -lt $macros.Count; $i++) {
-        $button = New-Control Button $macros[$i].Name 0 0 150 116 $panel
+        $button = New-Control Button $macros[$i].Name 0 0 100 32 $panel
         Style-Button $button 'White' '#203932'
-        $button.Margin = New-Object Windows.Forms.Padding(4,4,6,6)
+        $button.Margin = New-Object Windows.Forms.Padding(2,2,3,2)
         $button.FlatAppearance.MouseOverBackColor = '#DEEEE6'
-        $button.TextImageRelation = 'ImageAboveText'
+        $button.TextImageRelation = 'ImageBeforeText'
         $button.Image = New-MacroImage $macros[$i].Name ([int]$macros[$i].Icon)
-        $tip.SetToolTip($button, ($macros[$i].Urls -join [Environment]::NewLine))
+        $width = [Windows.Forms.TextRenderer]::MeasureText($button.Text,$button.Font).Width
+        $button.Width = [Math]::Min(155,[Math]::Max(56,$width + 32))
+        $button.AutoEllipsis = $true
+        $tip.SetToolTip($button, ($button.Text + [Environment]::NewLine + ($macros[$i].Urls -join [Environment]::NewLine)))
         $button.UseMnemonic = $false
         $button.Tag = $i
         $button.Add_Click({ param($sender, $eventArgs) Open-Private $macros[$sender.Tag].Urls })
@@ -223,7 +226,7 @@ function Render-Macros {
     }
 }
 
-Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
+Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @'
 using System;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
@@ -232,8 +235,16 @@ public class PhrasePalette : Form {
     protected override CreateParams CreateParams {
         get { var cp = base.CreateParams; cp.ExStyle |= 0x08000000; return cp; }
     }
+    public TextBox SearchBox { get; set; }
+    public IntPtr PreviousWindow { get; private set; }
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
     protected override void WndProc(ref Message m) {
-        if (m.Msg == 0x21) { m.Result = (IntPtr)3; return; }
+        if (m.Msg == 0x21) {
+            bool editing = SearchBox != null && SearchBox.RectangleToScreen(SearchBox.ClientRectangle).Contains(Cursor.Position);
+            if (editing && GetForegroundWindow() != Handle) PreviousWindow = GetForegroundWindow();
+            m.Result = (IntPtr)(editing ? 1 : 3);
+            return;
+        }
         base.WndProc(ref m);
     }
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -303,6 +314,8 @@ function Render-Phrases {
     }
     for ($i=0; $i -lt $phrases.Count; $i++) {
         # Labels support clicks without asking Windows for keyboard focus.
+        $term = $phraseSearch.Text.Trim()
+        if ($term.Length -and $phrases[$i].Name.IndexOf($term,[StringComparison]::OrdinalIgnoreCase) -lt 0 -and $phrases[$i].Text.IndexOf($term,[StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
         $tile = New-Control Label $phrases[$i].Name 0 0 263 42 $phraseList
         $tile.TextAlign = 'MiddleLeft'
         $tile.Padding = New-Object Windows.Forms.Padding(12,0,6,0)
@@ -317,6 +330,10 @@ function Render-Phrases {
             if ($e.Button -ne 'Left') { return }
             try {
                 $target = [PhrasePalette]::GetForegroundWindow()
+                if ($target -eq $phraseWindow.Handle -and $phraseWindow.PreviousWindow -ne [IntPtr]::Zero) {
+                    $target = $phraseWindow.PreviousWindow
+                    if (-not [PhrasePalette]::SetForegroundWindow($target) -or [PhrasePalette]::GetForegroundWindow() -ne $target) { throw '입력할 칸을 선택한 뒤 문구를 클릭하세요.' }
+                }
                 if ($target -eq [IntPtr]::Zero -or $target -eq $phraseWindow.Handle) { throw '먼저 입력할 칸을 클릭하세요.' }
                 $data = New-Object Windows.Forms.DataObject
                 $data.SetText([string]$phrases[$sender.Tag].Text,[Windows.Forms.TextDataFormat]::UnicodeText)
@@ -345,6 +362,10 @@ function Render-Phrases {
         })
         $tile.ContextMenuStrip=$menu
     }
+    $count = $phraseList.Controls.Count
+    if ($phraseSearch.Text.Trim()) {
+        $phraseStatus.Text = "검색 결과 $count개 / 전체 $($phrases.Count)개"
+    } else { $phraseStatus.Text = "전체 $($phrases.Count)개 · 입력할 칸을 선택한 뒤 문구를 클릭하세요." }
 }
 function Open-Palette {
     if ($phraseWindow -and -not $phraseWindow.IsDisposed) { $phraseWindow.Show(); return }
@@ -368,11 +389,19 @@ function Open-Palette {
     $newPhrase = New-Control Button '+  문구 등록' 15 14 278 37 $phraseWindow
     Style-Button $newPhrase '#186751' 'White'
     $newPhrase.Add_Click({ Edit-Phrase -1 })
-    $script:phraseList = New-Control FlowLayoutPanel '' 12 65 286 295 $phraseWindow
+    [void](New-Control Label '찾기' 15 69 40 25 $phraseWindow)
+    $script:phraseSearch = New-Control TextBox '' 58 65 168 29 $phraseWindow
+    $phraseSearch.AccessibleName = '이름 또는 문구 내용 찾기'
+    $phraseWindow.SearchBox = $phraseSearch
+    $clear = New-Control Button '지우기' 232 62 62 32 $phraseWindow
+    $clear.Add_Click({ $phraseSearch.Clear() })
+    $phraseSearch.Add_KeyDown({param($sender,$e) if ($e.KeyCode -eq 'Escape') { $sender.Clear(); $e.SuppressKeyPress=$true }})
+    $script:phraseList = New-Control FlowLayoutPanel '' 12 110 286 250 $phraseWindow
     $phraseList.AutoScroll = $true
     $phraseList.WrapContents = $false
     $phraseList.FlowDirection = 'TopDown'
     $script:phraseStatus = New-Control Label '입력칸 선택 후 문구를 클릭하세요. 우클릭으로 수정·삭제할 수 있습니다.' 15 370 279 50 $phraseWindow
+    $phraseSearch.Add_TextChanged({ Render-Phrases })
     Render-Phrases
     $phraseWindow.Show($form)
 }
@@ -385,11 +414,11 @@ $private.Add_Click({ Open-Private @() })
 $open.Add_Click({ if ($addressBox.Text.Trim()) { Open-Private @($addressBox.Text) } })
 $form.AcceptButton = $open
 Render-Macros
-$installedVersion = [version]'1.3.0'
+$installedVersion = [version]'1.4.0'
 $appPath = $PSCommandPath
 $baseUrl = 'https://raw.githubusercontent.com/jsanghwan-rgb/personal-macro-browser/main'
 $updateButton = New-Control Button '업데이트 확인' 552 522 144 35 $form
-$status = New-Control Label '버전 1.3.0' 24 526 518 48 $form
+$status = New-Control Label '버전 1.4.0' 24 526 518 48 $form
 $form.ClientSize = New-Object Drawing.Size(720, 579)
 
 Style-Button $updateButton '#DCE7E2' '#214A40'
