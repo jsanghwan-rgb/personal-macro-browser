@@ -11,7 +11,8 @@ $folder = Join-Path $env:LOCALAPPDATA 'PersonalMacroBrowser'
 $file = Join-Path $folder 'macros.json'
 $macros = @()
 if (Test-Path -LiteralPath $file) {
-    $macros = @(Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json)
+    $loaded = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -ne $loaded) { $macros = @($loaded) }
 }
 
 function New-Control($type, $label, $x, $y, $width, $height, $parent) {
@@ -70,19 +71,64 @@ $form.MaximizeBox = $false
 $form.AutoScaleMode = 'Dpi'
 $form.Font = New-Object Drawing.Font('Malgun Gothic', 10)
 
-[void](New-Control Label '시크릿 모드 · 매크로 버튼' 18 16 585 25 $form)
-$addressBox = New-Control TextBox '' 18 52 456 28 $form
-$open = New-Control Button '주소 열기' 486 49 116 32 $form
-$private = New-Control Button '빈 시크릿 창 열기' 18 93 174 32 $form
-$add = New-Control Button '버튼 등록' 426 93 176 32 $form
-$panel = New-Control FlowLayoutPanel '' 18 145 584 216 $form
+$form.BackColor = '#F1F5F4'
+$form.ForeColor = '#163C38'
+function Style-Button($control, $background, $foreground) {
+    $control.FlatStyle = 'Flat'
+    $control.FlatAppearance.BorderSize = 0
+    $control.BackColor = $background
+    $control.ForeColor = $foreground
+    $control.Cursor = 'Hand'
+}
+$header = New-Control Panel '' 0 0 720 131 $form
+$header.BackColor = '#153E39'
+$title = New-Control Label '매크로 브라우저' 24 18 400 40 $header
+$title.Font = New-Object Drawing.Font('Malgun Gothic', 18, [Drawing.FontStyle]::Bold)
+$title.ForeColor = 'White'
+$private = New-Control Button '새 시크릿 창' 560 19 136 35 $header
+Style-Button $private '#28564F' 'White'
+$addressBox = New-Control TextBox '' 24 78 531 29 $header
+$addressBox.AccessibleName = '웹 주소'
+$open = New-Control Button '주소 열기' 568 73 128 38 $header
+Style-Button $open '#A8E6C9' '#10382E'
+$heading = New-Control Label '내 매크로' 24 156 300 38 $form
+$heading.Font = New-Object Drawing.Font('Malgun Gothic', 15, [Drawing.FontStyle]::Bold)
+$add = New-Control Button '+  매크로 등록' 552 151 144 38 $form
+Style-Button $add '#186751' 'White'
+$panel = New-Control FlowLayoutPanel '' 20 206 680 265 $form
 $panel.AutoScroll = $true
-[void](New-Control Label '버튼을 오른쪽 클릭하면 수정하거나 삭제할 수 있습니다.' 18 373 584 24 $form)
+$tip = New-Object Windows.Forms.ToolTip
+$hint = New-Control Label '아이콘을 오른쪽 클릭하면 수정하거나 삭제할 수 있습니다.' 24 482 670 27 $form
+$hint.ForeColor = '#50645D'
+$icons = @('자동 · 첫 글자','★  즐겨찾는 작업','◆  업무','●  개인','▲  투자','♫  음악','☀  일상')
+$symbols = @('', '★','◆','●','▲','♫','☀')
+$palette = @('#226E5B','#82542B','#486994','#875876','#456B43','#675499')
+function New-MacroImage($name, $choice) {
+    $first = [Globalization.StringInfo]::GetNextTextElement($name)
+    $glyph = $first
+    if ($choice -gt 0 -and $choice -lt $symbols.Count) { $glyph = $symbols[$choice] }
+    $color = $palette[([int][char]$name[0]) % $palette.Count]
+    $bitmap = New-Object Drawing.Bitmap(54,54)
+    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    $brush = New-Object Drawing.SolidBrush([Drawing.ColorTranslator]::FromHtml($color))
+    $font = New-Object Drawing.Font('Malgun Gothic',19,[Drawing.FontStyle]::Bold)
+    $fmt = New-Object Drawing.StringFormat
+    try {
+        $graphics.SmoothingMode = 'AntiAlias'
+        $graphics.TextRenderingHint = 'AntiAliasGridFit'
+        $graphics.FillEllipse($brush,1,1,52,52)
+        $fmt.Alignment = 'Center'
+        $fmt.LineAlignment = 'Center'
+        $bounds = New-Object Drawing.RectangleF(0,0,54,54)
+        $graphics.DrawString($glyph,$font,[Drawing.Brushes]::White,$bounds,$fmt)
+    } finally { $fmt.Dispose(); $font.Dispose(); $brush.Dispose(); $graphics.Dispose() }
+    return $bitmap
+}
 
 function Edit-Macro([int]$index) {
     $dialog = New-Object Windows.Forms.Form
     $dialog.Text = '매크로 버튼 설정'
-    $dialog.ClientSize = New-Object Drawing.Size(480, 310)
+    $dialog.ClientSize = New-Object Drawing.Size(480, 385)
     $dialog.StartPosition = 'CenterParent'
     $dialog.FormBorderStyle = 'FixedDialog'
     $dialog.MaximizeBox = $false
@@ -99,9 +145,19 @@ function Edit-Macro([int]$index) {
         $nameBox.Text = $macros[$index].Name
         $urlsBox.Lines = [string[]]$macros[$index].Urls
     }
-    $save = New-Control Button '저장' 364 266 100 30 $dialog
+    $dialog.BackColor = '#F1F5F4'
+    [void](New-Control Label '아이콘' 16 263 70 25 $dialog)
+    $picker = New-Control ComboBox '' 93 261 370 33 $dialog
+    $picker.DropDownStyle = 'DropDownList'
+    $picker.Items.AddRange([object[]]$icons)
+    $picker.SelectedIndex = 0
+    if ($index -ge 0) {
+        $choice = [int]$macros[$index].Icon
+        if ($choice -ge 0 -and $choice -lt $icons.Count) { $picker.SelectedIndex = $choice }
+    }
+    $save = New-Control Button '저장' 364 330 100 30 $dialog
     $save.DialogResult = 'OK'
-    $cancel = New-Control Button '취소' 252 266 100 30 $dialog
+    $cancel = New-Control Button '취소' 252 330 100 30 $dialog
     $cancel.DialogResult = 'Cancel'
     $dialog.CancelButton = $cancel
     try {
@@ -112,7 +168,7 @@ function Edit-Macro([int]$index) {
                 $urls = @($urlsBox.Lines | Where-Object { $_.Trim() } | ForEach-Object { Convert-Address $_ })
                 if (-not $urls.Count) { throw '웹 주소를 하나 이상 입력해 주세요.' }
                 if (($urls -join ' ').Length -gt 24000) { throw '주소가 너무 깁니다. 버튼을 두 개로 나눠 주세요.' }
-                $entry = [pscustomobject]@{ Name = $name; Urls = $urls }
+                $entry = [pscustomobject]@{ Name = $name; Urls = $urls; Icon = $picker.SelectedIndex }
                 $next = @($macros)
                 if ($index -ge 0) { $next[$index] = $entry }
                 else { $next += $entry }
@@ -127,10 +183,20 @@ function Edit-Macro([int]$index) {
 function Render-Macros {
     foreach ($old in @($panel.Controls)) {
         if ($old.ContextMenuStrip) { $old.ContextMenuStrip.Dispose() }
+        if ($old -is [Windows.Forms.Button] -and $old.Image) { $old.Image.Dispose() }
         $old.Dispose()
     }
+    if (-not $macros.Count) {
+        [void](New-Control Label '자주 쓰는 사이트를 매크로로 등록해 보세요.' 0 0 460 44 $panel)
+    }
     for ($i = 0; $i -lt $macros.Count; $i++) {
-        $button = New-Control Button $macros[$i].Name 0 0 176 44 $panel
+        $button = New-Control Button $macros[$i].Name 0 0 150 116 $panel
+        Style-Button $button 'White' '#203932'
+        $button.Margin = New-Object Windows.Forms.Padding(4,4,6,6)
+        $button.FlatAppearance.MouseOverBackColor = '#DEEEE6'
+        $button.TextImageRelation = 'ImageAboveText'
+        $button.Image = New-MacroImage $macros[$i].Name ([int]$macros[$i].Icon)
+        $tip.SetToolTip($button, ($macros[$i].Urls -join [Environment]::NewLine))
         $button.UseMnemonic = $false
         $button.Tag = $i
         $button.Add_Click({ param($sender, $eventArgs) Open-Private $macros[$sender.Tag].Urls })
@@ -162,13 +228,14 @@ $private.Add_Click({ Open-Private @() })
 $open.Add_Click({ if ($addressBox.Text.Trim()) { Open-Private @($addressBox.Text) } })
 $form.AcceptButton = $open
 Render-Macros
-$installedVersion = [version]'1.1.0'
+$installedVersion = [version]'1.2.0'
 $appPath = $PSCommandPath
 $baseUrl = 'https://raw.githubusercontent.com/jsanghwan-rgb/personal-macro-browser/main'
-$updateButton = New-Control Button '업데이트 확인' 207 93 185 32 $form
-$status = New-Control Label '버전 1.1.0' 18 406 584 48 $form
-$form.ClientSize = New-Object Drawing.Size(620, 460)
+$updateButton = New-Control Button '업데이트 확인' 552 522 144 35 $form
+$status = New-Control Label '버전 1.2.0' 24 526 518 48 $form
+$form.ClientSize = New-Object Drawing.Size(720, 579)
 
+Style-Button $updateButton '#DCE7E2' '#214A40'
 function Check-Update {
     $updateButton.Enabled = $false
     $status.Text = '새 버전 확인 중…'
