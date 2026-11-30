@@ -1,4 +1,13 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿$created=$false
+$wake=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::AutoReset,'Local\PersonalMacroBrowser.Open')
+$single=[Threading.Mutex]::new($true,'Local\PersonalMacroBrowser.Instance',[ref]$created)
+if (-not $created) {
+    [void]$wake.Set()
+    $wake.Dispose()
+    $single.Dispose()
+    return
+}
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
@@ -43,7 +52,7 @@ function Open-Private($addresses) {
     try {
         if (-not $chrome) { throw 'Chrome을 찾을 수 없습니다. Google Chrome 설치 후 다시 실행해 주세요.' }
         $urls = foreach ($address in $addresses) { '"' + (Convert-Address $address) + '"' }
-        $arguments = (@('--incognito', '--new-window') + $urls) -join ' '
+        $arguments = (@('--incognito') + $urls) -join ' '
         Start-Process -FilePath $chrome -ArgumentList $arguments
     } catch { Show-Error $_.Exception.Message }
 }
@@ -403,7 +412,7 @@ function Open-Palette {
     $script:phraseStatus = New-Control Label '입력칸 선택 후 문구를 클릭하세요. 우클릭으로 수정·삭제할 수 있습니다.' 15 370 279 50 $phraseWindow
     $phraseSearch.Add_TextChanged({ Render-Phrases })
     Render-Phrases
-    $phraseWindow.Show($form)
+    $phraseWindow.Show()
 }
 $paletteButton = New-Control Button '자동 입력 팔레트' 386 151 155 38 $form
 Style-Button $paletteButton '#DCE7E2' '#214A40'
@@ -448,7 +457,7 @@ readNews();setInterval(readNews,15000);
         $json = ConvertTo-Json -Compress -InputObject $links
         [IO.File]::WriteAllText((Join-Path $homeDir 'shortcuts.js'),"for(const x of $json){const a=anchor(x.name,x.url);if(a)el('links').append(a);}")
         Start-NewsRefresh
-        Start-Process -FilePath $chrome -ArgumentList ('--incognito --new-window "'+([Uri]$startPage).AbsoluteUri+'"')
+        Start-Process -FilePath $chrome -ArgumentList ('--incognito "'+([Uri]$startPage).AbsoluteUri+'"')
     } catch { Show-Error $_.Exception.Message }
 }
 function Start-NewsRefresh {
@@ -480,17 +489,16 @@ function Start-NewsRefresh {
 $newsTimer = New-Object Windows.Forms.Timer
 $newsTimer.Interval=600000
 $newsTimer.Add_Tick({Start-NewsRefresh})
-$form.Add_FormClosed({$newsTimer.Dispose(); if ($script:newsJob) {Remove-Job $script:newsJob -Force}})
 
 $private.Add_Click({ Open-Home })
 $open.Add_Click({ if ($addressBox.Text.Trim()) { Open-Private @($addressBox.Text) } })
 $form.AcceptButton = $open
 Render-Macros
-$installedVersion = [version]'1.5.0'
+$installedVersion = [version]'1.6.0'
 $appPath = $PSCommandPath
 $baseUrl = 'https://raw.githubusercontent.com/jsanghwan-rgb/personal-macro-browser/main'
 $updateButton = New-Control Button '업데이트 확인' 552 522 144 35 $form
-$status = New-Control Label '버전 1.5.0' 24 526 518 48 $form
+$status = New-Control Label '버전 1.6.0' 24 526 518 48 $form
 $form.ClientSize = New-Object Drawing.Size(720, 579)
 
 Style-Button $updateButton '#DCE7E2' '#214A40'
@@ -524,7 +532,56 @@ function Check-Update {
     }
 }
 $updateButton.Add_Click({ Check-Update })
-$form.Add_Shown({ Open-Home; $newsTimer.Start(); Check-Update })
-
-[void]$form.ShowDialog()
-$form.Dispose()
+$context = New-Object Windows.Forms.ApplicationContext
+$tray = New-Object Windows.Forms.NotifyIcon
+$tray.Icon = [Drawing.SystemIcons]::Application
+$tray.Text = '개인 매크로 브라우저'
+$trayMenu = New-Object Windows.Forms.ContextMenuStrip
+$trayMenu.Items.Add('시작 화면 열기').Add_Click({ Open-Home })
+$trayMenu.Items.Add('자동 입력 팔레트').Add_Click({ Open-Palette })
+$trayMenu.Items.Add('매크로 관리').Add_Click({ $form.Show(); $form.Activate() })
+$trayMenu.Items.Add('업데이트 확인').Add_Click({
+    Check-Update
+    $tray.ShowBalloonTip(3000,'개인 매크로 브라우저',$status.Text,[Windows.Forms.ToolTipIcon]::Info)
+})
+$trayMenu.Items.Add('종료').Add_Click({ $context.ExitThread() })
+$tray.ContextMenuStrip = $trayMenu
+$tray.Add_DoubleClick({ Open-Home })
+$form.Add_FormClosing({
+    param($sender,$argsClose)
+    if ($argsClose.CloseReason -eq 'UserClosing') {
+        $argsClose.Cancel=$true
+        $sender.Hide()
+    }
+})
+$wakeTimer = New-Object Windows.Forms.Timer
+$wakeTimer.Interval=300
+$wakeTimer.Add_Tick({
+    if ($wake.WaitOne(0)) {
+        if ($script:updateInstalled) { $script:restartRequested=$true; $context.ExitThread() }
+        else { Open-Home }
+    }
+})
+try {
+    $tray.Visible=$true
+    Open-Home
+    $newsTimer.Start()
+    $wakeTimer.Start()
+    Check-Update
+    [Windows.Forms.Application]::Run($context)
+} finally {
+    $wakeTimer.Dispose()
+    $newsTimer.Dispose()
+    $tray.Visible=$false
+    $tray.Dispose()
+    $trayMenu.Dispose()
+    if ($script:newsJob) { Remove-Job $script:newsJob -Force }
+    if ($phraseWindow) { $phraseWindow.Dispose() }
+    $form.Dispose()
+    $wake.Dispose()
+    $single.ReleaseMutex()
+    $single.Dispose()
+}
+if ($script:restartRequested) {
+    Start-Process (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -ArgumentList ('-NoProfile -STA -ExecutionPolicy Bypass -File "'+$appPath+'"')
+}
