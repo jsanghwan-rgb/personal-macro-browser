@@ -1646,6 +1646,102 @@ function New-WorkStatus($parent,[int]$top,[string]$caption) {
  return $label
 }
 
+function Close-WorkSuggestions($suggestionUi) {
+ $suggestionUi.List.Hide()
+ $suggestionUi.List.SelectedIndex = -1
+}
+
+function Select-WorkSuggestion($suggestionUi,[int]$index) {
+ if ($index -lt 0 -or $index -ge $suggestionUi.Choices.Count) { return }
+ $choice = $suggestionUi.Choices[$index]
+ $suggestionUi.Choosing = $true
+ try {
+  Close-WorkSuggestions $suggestionUi
+  [void]$suggestionUi.Field.Focus()
+  $suggestionUi.Field.Text = $choice.Value
+  $suggestionUi.Field.SelectionStart = $suggestionUi.Field.TextLength
+ } finally { $suggestionUi.Choosing = $false }
+ & ($suggestionUi.OnPick) $choice
+}
+
+function Show-WorkSuggestions($suggestionUi,$choices) {
+ if ($suggestionUi.Choosing) { return }
+ $list = $suggestionUi.List
+ $field = $suggestionUi.Field
+ if (!$field.Focused -or !$field.Text.Trim() -or !$choices.Count) {
+  Close-WorkSuggestions $suggestionUi
+  return
+ }
+ $suggestionUi.Choices = @($choices | Select-Object -First 8)
+ $list.BeginUpdate()
+ try {
+  $list.Items.Clear()
+  foreach ($choice in $suggestionUi.Choices) { [void]$list.Items.Add($choice.Label) }
+ } finally { $list.EndUpdate() }
+ $list.SetBounds($field.Left,$field.Bottom+2,$field.Width,($list.ItemHeight*$list.Items.Count+6))
+ $list.BringToFront()
+ $list.Show()
+}
+
+function New-WorkSuggestions($parent,$field,[string]$caption,[scriptblock]$onPick) {
+ $list = New-Object Windows.Forms.ListBox
+ $list.Visible = $false
+ $list.TabStop = $false
+ $list.IntegralHeight = $false
+ $list.HorizontalScrollbar = $true
+ $list.AccessibleName = $caption
+ $list.BackColor = '#F7FAFF'
+ $list.Anchor = $field.Anchor
+ $parent.Controls.Add($list)
+ $suggestionUi = [pscustomobject]@{ Field=$field; List=$list; Choices=@(); Choosing=$false; OnPick=$onPick }
+ $field.Tag = $suggestionUi
+ $list.Tag = $suggestionUi
+ $previewKeys = {
+  param($sender,$e)
+  if (!$sender.Tag.List.Visible) { return }
+  if ($e.KeyCode -eq 'Up' -or $e.KeyCode -eq 'Down' -or $e.KeyCode -eq 'Escape' -or
+      ($e.KeyCode -eq 'Enter' -and $sender.Tag.List.SelectedIndex -ge 0)) { $e.IsInputKey = $true }
+ }
+ $field.Add_PreviewKeyDown($previewKeys)
+ $list.Add_PreviewKeyDown($previewKeys)
+ $handleKeys = {
+  param($sender,$e)
+  $suggestionUi = $sender.Tag
+  if (!$suggestionUi.List.Visible) { return }
+  $current = $suggestionUi.List.SelectedIndex
+  if ($e.KeyCode -eq 'Down') {
+   $suggestionUi.List.SelectedIndex = [Math]::Min($current+1,$suggestionUi.List.Items.Count-1)
+  } elseif ($e.KeyCode -eq 'Up') {
+   $suggestionUi.List.SelectedIndex = [Math]::Max($current-1,0)
+  } elseif ($e.KeyCode -eq 'Escape') {
+   Close-WorkSuggestions $suggestionUi
+   [void]$suggestionUi.Field.Focus()
+  } elseif ($e.KeyCode -eq 'Enter' -and $current -ge 0) {
+   Select-WorkSuggestion $suggestionUi $current
+  } else { return }
+  $e.SuppressKeyPress = $true
+ }
+ $field.Add_KeyDown($handleKeys)
+ $list.Add_KeyDown($handleKeys)
+ $leave = {
+  param($sender,$e)
+  if (!$sender.IsHandleCreated -or $sender.IsDisposed) { return }
+  [void]$sender.BeginInvoke([Action[object]]{
+   param($suggestionUi)
+   if (!$suggestionUi.Field.IsDisposed -and !$suggestionUi.Field.Focused -and !$suggestionUi.List.Focused) {
+    Close-WorkSuggestions $suggestionUi
+   }
+  },[object[]]@($sender.Tag))
+ }
+ $field.Add_Leave($leave)
+ $list.Add_Leave($leave)
+ $list.Add_MouseUp({
+  param($sender,$e)
+  if ($e.Button -eq 'Left') { Select-WorkSuggestion $sender.Tag ($sender.IndexFromPoint($e.Location)) }
+ })
+ return $suggestionUi
+}
+
 function Get-WorkCell($snapshot,[string]$sheet,[string]$cell) {
  $value = $null
  if ($snapshot.Cells.TryGetValue(($sheet+[char]31+$cell),[ref]$value)) { return $value.Trim() }
@@ -1835,6 +1931,37 @@ function Read-WorkDocument($candidate) {
  return [pscustomobject]@{File=$file;Entries=$entries;ReadError=$problem}
 }
 
+function Get-DocumentSuggestions($documents,[string]$query,[string]$kind,$startDate,$endDate) {
+ $text = ($query -replace '\s+',' ').Trim()
+ if (!$text) { return }
+ $options = @(foreach ($document in $documents) {
+  foreach ($entry in $document.Entries) {
+   if (($kind -ne '전체' -and $kind -ne $entry.Kind) -or
+       ($null -ne $startDate -and $entry.Date -lt $startDate) -or
+       ($null -ne $endDate -and $entry.Date -gt $endDate)) { continue }
+   $labels = @($entry.Title)
+   if ($entry.Kind -ne 'JSA') { $labels += @($entry.Detail -split ' · ' -replace '^\s*\d+\s*[.)]\s*','') }
+   if (!$entry.Title) { $labels += $document.File.BaseName }
+   foreach ($label in $labels) {
+    $value = ([string]$label -replace '\s+',' ').Trim()
+    if (!$value -or $value.IndexOf($text,[StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+    [pscustomobject]@{
+     Label=$entry.Kind+' · '+$value; Value=$value; Date=$entry.Date
+     Prefix=$value.StartsWith($text,[StringComparison]::OrdinalIgnoreCase)
+    }
+   }
+  }
+ })
+ $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+ $count = 0
+ foreach ($option in ($options | Sort-Object @{Expression='Prefix';Descending=$true},@{Expression='Date';Descending=$true},Value)) {
+  if (!$seen.Add($option.Value)) { continue }
+  $option
+  $count++
+  if ($count -eq 8) { break }
+ }
+}
+
 function Show-WorkDocumentSearch {
  try { Initialize-JsaComparison }
  catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'문서 검색'); return }
@@ -1873,7 +2000,7 @@ function Show-WorkDocumentSearch {
   $datePicker.Checked = $false
   $dialog.Controls.Add($datePicker)
  }
- $status = New-WorkStatus $dialog 78 '작업명, 부서, 파일명으로 검색합니다. 날짜는 체크한 경우에만 적용합니다.'
+ $status = New-WorkStatus $dialog 78 '입력하면 작업명 후보가 표시됩니다. 날짜는 체크한 경우에만 적용합니다.'
  $grid = New-WorkLookupGrid $dialog 103 278 @('날짜','기준','구분','작업명 / 일보 제목','파일')
  $grid.Columns[0].FillWeight = 70
  $grid.Columns[1].FillWeight = 43
@@ -1922,8 +2049,22 @@ function Show-WorkDocumentSearch {
   $status.Text = '검색 결과 '+$grid.Rows.Count+'개 · 업무 문서 폴더' + $(if ($state.Extra) { '와 추가 폴더' })
   if ($state.Failed) { $status.Text += ' · 읽지 못한 파일 또는 폴더 '+$state.Failed+'개' }
  }
+ $docSuggestions = New-WorkSuggestions $dialog $query '작업명 추천' { & $applyFilters }
+ $updateSuggestions = {
+  if ($docSuggestions.Choosing) { return }
+  if (!$query.Focused -or !$query.Text.Trim() -or $timer.Enabled) {
+   Close-WorkSuggestions $docSuggestions
+   return
+  }
+  $startDate = if ($from.Checked) { $from.Value.Date }
+  $endDate = if ($until.Checked) { $until.Value.Date }
+  $choices = @(Get-DocumentSuggestions $state.Documents $query.Text ([string]$type.SelectedItem) $startDate $endDate)
+  Show-WorkSuggestions $docSuggestions $choices
+ }
+ $query.Add_TextChanged({ & $updateSuggestions })
  $startScan = {
   $timer.Stop()
+  Close-WorkSuggestions $docSuggestions
   $state.Queue.Clear()
   $state.Documents.Clear()
   $grid.Rows.Clear()
@@ -1957,6 +2098,7 @@ function Show-WorkDocumentSearch {
    $timer.Stop()
    $find.Enabled = $true
    & $applyFilters
+   & $updateSuggestions
   }
  })
  $grid.Add_SelectionChanged({
@@ -1975,7 +2117,7 @@ function Show-WorkDocumentSearch {
   try { Start-Process -FilePath ([IO.Path]::GetDirectoryName($grid.CurrentRow.Tag)) -ErrorAction Stop }
   catch { $status.Text = $_.Exception.Message }
  })
- $find.Add_Click({ & $applyFilters })
+ $find.Add_Click({ Close-WorkSuggestions $docSuggestions; & $applyFilters })
  $reload.Add_Click({ & $startScan })
  $choose.Add_Click({
   $picker = New-Object Windows.Forms.FolderBrowserDialog
@@ -2003,36 +2145,56 @@ function Show-DepartmentLookup {
  $dialog.Controls.Add($query)
  $import = New-Button '명단 가져오기' $dialog 350 10 122 28 '#D9E7FA'
  $import.Anchor = 'Top,Right'
- $status = New-WorkStatus $dialog 47 '부서, 현장, 담당자 이름을 검색하세요.'
+ $status = New-WorkStatus $dialog 47 '부서, 현장, 담당자 이름을 입력하면 선택할 후보가 표시됩니다.'
  $grid = New-WorkLookupGrid $dialog 74 286 @('부서 / 현장','담당자','직책')
  $grid.Columns[0].FillWeight = 148
  $grid.Columns[1].FillWeight = 81
  $grid.Columns[2].FillWeight = 71
- $state = @{ Contacts=@() }
+ $state = @{ Contacts=@(); SelectedDepartment='' }
  $render = {
+  param([switch]$Suggest)
   $grid.Rows.Clear()
   $lookupKey = Get-DepartmentSearchKey $query.Text
   $terms = @($query.Text.Trim() -split '\s+' | ForEach-Object { Get-DepartmentSearchKey $_ } | Where-Object { $_ })
   $results = @(foreach ($contact in $state.Contacts) {
    $department = Get-DepartmentSearchKey $contact.Department
+   if ($state.SelectedDepartment -and $state.SelectedDepartment -ne $department) { continue }
    $aliases = @($contact.Aliases -split '\|' | ForEach-Object { Get-DepartmentSearchKey $_ })
    $exact = $lookupKey -and ($lookupKey -eq $department -or $lookupKey -in $aliases)
-   $searchable = $department+($aliases -join '')+(Get-DepartmentSearchKey $contact.Name)
+   $searchable = (@($department) + $aliases + @((Get-DepartmentSearchKey $contact.Name))) -join ' '
+   $prefix = $lookupKey -and $department.StartsWith($lookupKey,[StringComparison]::Ordinal)
    $matched = $true
    foreach ($term in $terms) {
     if (!$searchable.Contains($term)) { $matched = $false; break }
    }
-   if ($exact -or $matched) { [pscustomobject]@{Exact=[bool]$exact;Contact=$contact} }
+   if ($exact -or $matched) { [pscustomobject]@{Exact=[bool]$exact;Prefix=[bool]$prefix;Contact=$contact} }
   })
-  foreach ($result in ($results | Sort-Object @{Expression='Exact';Descending=$true},@{Expression={$_.Contact.Department}})) {
+  $ranked = @($results | Sort-Object @{Expression='Exact';Descending=$true},@{Expression='Prefix';Descending=$true},@{Expression={$_.Contact.Department}})
+  foreach ($result in $ranked) {
    $contact = $result.Contact
    [void]$grid.Rows.Add([object[]]@($contact.Department,$contact.Name,$contact.Role))
+  }
+  if ($Suggest) {
+   $choices = @(foreach ($result in ($ranked | Select-Object -First 8)) {
+    $contact = $result.Contact
+    [pscustomobject]@{Label=$contact.Department+' · '+$contact.Name;Value=$contact.Department}
+   })
+   Show-WorkSuggestions $departmentSuggestions $choices
   }
   $status.Text = if (!$state.Contacts.Count) { '명단 가져오기를 눌러 담당자 CSV를 등록하세요.' }
                  elseif (!$results.Count) { '등록된 명단에서 일치하는 항목이 없습니다.' }
                  else { '검색 결과 '+$results.Count+'개 · 등록된 명단 기준' }
  }
- $query.Add_TextChanged({ & $render })
+ $departmentSuggestions = New-WorkSuggestions $dialog $query '부서 추천' {
+  param($choice)
+  $state.SelectedDepartment = Get-DepartmentSearchKey $choice.Value
+  & $render
+ }
+ $query.Add_TextChanged({
+  if ($departmentSuggestions.Choosing) { return }
+  $state.SelectedDepartment = ''
+  & $render -Suggest
+ })
  $import.Add_Click({
   $picker = New-Object Windows.Forms.OpenFileDialog
   try {
@@ -2638,7 +2800,7 @@ function Check-Update {
  try {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $m=Invoke-RestMethod "$baseUrl/update.json" -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.3'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.4'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
    [pscustomobject]@{Name='home.html'; Path=(Join-Path $root 'home.html'); Hash=$m.homeSha}
