@@ -1117,7 +1117,18 @@ function Register-BrowserTab($view) {
  $tabClose.Tag = $view
  $tooltips.SetToolTip($tabClose,'새 탭 닫기')
  $tabClose.Add_Click({ param($sender,$eventArgs) Close-BrowserTab $sender.Tag })
- $view.Tag = @{Page=$page;TitleButton=$tabTitle;CloseButton=$tabClose;Position=[Drawing.Point]::Empty;ZoomHost='';Loading=$false}
+ $view.Tag = @{Page=$page;TitleButton=$tabTitle;CloseButton=$tabClose;Position=[Drawing.Point]::Empty;ZoomHost='';Loading=$false;PermitFrames=[Collections.Generic.List[object]]::new()}
+ $view.CoreWebView2.add_FrameCreated({
+  param($sender,$e)
+  $current = Find-BrowserView $sender
+  if (!$current -or !$e.Frame) { return }
+  $frames = $current.Tag.PermitFrames
+  for ($i=$frames.Count-1;$i -ge 0;$i--) {
+   try { if ($frames[$i].IsDestroyed()) { $frames.RemoveAt($i) } }
+   catch { $frames.RemoveAt($i) }
+  }
+  $frames.Add($e.Frame)
+ })
  $tabs.Controls.Add($page)
  Finish-RibbonList $tabs -KeepPosition
  Resize-NavigationRow
@@ -2338,10 +2349,11 @@ function Get-ComparableWorkText([string]$value) {
 function Update-PermitJsaPanel($comparison) {
  $comparison.Grid.Rows.Clear()
  $sheet = [string]$comparison.Sheet.SelectedItem
- if (!$comparison.Snapshot -or !$sheet) { return }
- if ($comparison.Mode.SelectedIndex -eq 1) {
+ $hasJsa = $null -ne $comparison.Snapshot -and [bool]$sheet
+ if ($hasJsa -and $comparison.Mode.SelectedIndex -eq 1) {
   $comparison.Grid.Columns[1].HeaderText = '셀'
   $comparison.Grid.Columns[2].HeaderText = '저장된 내용'
+  $comparison.Grid.Columns[2].Visible = $true
   $comparison.Grid.Columns[3].Visible = $false
   $fields = @(@('허가번호','H3'),@('작업부서','Z3'),@('작업명','H4'),@('작업일','Z4'),@('장비','H10'),@('노출물질','Z10'))
   foreach ($field in $fields) {
@@ -2367,10 +2379,20 @@ function Update-PermitJsaPanel($comparison) {
  }
  $comparison.Grid.Columns[1].HeaderText = '허가서'
  $comparison.Grid.Columns[2].HeaderText = 'JSA'
- $comparison.Grid.Columns[3].Visible = $true
+ $comparison.Grid.Columns[2].Visible = $hasJsa
+ $comparison.Grid.Columns[3].Visible = $hasJsa
  $permit = $comparison.Permit.Text
  $jobName = $comparison.Job.Text
  $date = Convert-PermitDate $comparison.Date.Text
+ if (!$hasJsa) {
+  $dateText = if ($date) { $date.ToString('yyyy-MM-dd') } else { $comparison.Date.Text }
+  foreach ($field in @(@('허가번호',$permit),@('작업명',$jobName),@('작업일',$dateText))) {
+   $value = $field[1]
+   if (!$value) { $value = '확인 필요' }
+   [void]$comparison.Grid.Rows.Add([object[]]@($field[0],$value,'',''))
+  }
+  return
+ }
  $jsaDate = Convert-WorkDate (Get-WorkCell $comparison.Snapshot $sheet 'Z4') $comparison.Snapshot.Date1904
  $fields = @(
   @('허가번호',$permit,(Get-WorkCell $comparison.Snapshot $sheet 'H3')),
@@ -2390,81 +2412,190 @@ function Read-PermitWebFields($comparison) {
  $view = $script:activeWeb
  if (!$view -or !$view.CoreWebView2) { $comparison.Status.Text = '작업허가서 탭을 먼저 여세요.'; return }
  $source = [string]$view.Source
+ $uri = $view.Source
+ if (!$uri -or $uri.Scheme -notin @('http','https')) {
+  $comparison.Status.Text = '왼쪽 탭에 웹 작업허가서를 먼저 여세요.'
+  return
+ }
+ $context = @{ Origin=$uri.GetLeftPart([UriPartial]::Authority); AllowKzFrames=($uri.Scheme -eq 'https' -and $uri.Host -eq 'she-p.koreazinc.co.kr') } | ConvertTo-Json -Compress
  $readScript = @'
 (() => {
- const fields = {Permit:['허가번호'],Job:['작업명내용','작업명','작업내용'],Date:['작업일자','작업일']};
- const controls='input:not([type=hidden]):not([type=password]):not([type=button]):not([type=checkbox]):not([type=radio]),textarea,[role=textbox],[contenteditable=true]';
- const visible = node => node && node.getClientRects().length &&
-   getComputedStyle(node).visibility!=='hidden';
- const normalize = value => value.normalize('NFKC').replace(/[\s*＊:：()（）]/g,'');
- const valueOf = node => {
-   if (!visible(node)) return '';
-   const value=(node.value ?? node.innerText ?? '').trim();
-   return value.length<=250 && !/^(선택|선택하세요|직접입력|-)$/.test(value) ? value : '';
- };
- function candidates(container, directText) {
-   if (!visible(container)) return [];
-   if (container.matches(controls)) return [valueOf(container)].filter(Boolean);
-   const found=[...container.querySelectorAll(controls)].map(valueOf).filter(Boolean);
-   if (!found.length && directText && !container.querySelector('label,dt,th')) return [valueOf(container)].filter(Boolean);
-   return found;
+ const context=PERMIT_CONTEXT_JSON;
+ const controls='input,textarea,[role=textbox],[contenteditable=true],time,[data-value]';
+ const labelSelector='label,th,dt,span,strong,b,p,div,td';
+ const modal='dialog,[role=dialog],[aria-modal=true],.el-dialog,.ant-modal,.modal.show';
+ const normalize=value=>String(value??'').normalize('NFKC').replace(/[\s*＊:：()（）\u200b-\u200f]/g,'').replace(/필수(입력)?$/,'');
+ const names = new Map([
+  ['허가번호','Permit'],['작업허가번호','Permit'],['허가서번호','Permit'],
+  ['작업명내용','Job'],['작업명','Job'],['작업내용','Job'],
+  ['작업일자','Date'],['작업일','Date'],['작업예정일','Date']
+ ]);
+ const keys=['Permit','Job','Date'];
+ const visible=node=>!!node && node.getClientRects().length>0 &&
+  !node.closest('[hidden],[aria-hidden=true]') && node.ownerDocument.defaultView.getComputedStyle(node).visibility==='visible';
+ const isControl=node=>node.matches(controls) &&
+  !node.matches('input[type=hidden],input[type=password],input[type=button],input[type=checkbox],input[type=radio],input[type=submit]');
+ function valueOf(node,kind,plain=false){
+  if(!visible(node) || (!plain && !isControl(node))) return '';
+  const text=String(node.value ?? node.getAttribute('datetime') ?? node.getAttribute('data-value') ?? node.innerText ?? '').trim();
+  if(!text || text.length>250 || /^(?:선택(?:하세요)?|직접\s*입력|입력하세요|-+)$/.test(text)) return '';
+  if(kind==='Permit'){
+   const id=text.normalize('NFKC').replace(/[\s\u200b-\u200f]/g,'');
+   return /^[A-Z0-9][A-Z0-9()./_-]{3,59}$/i.test(id) && /\d/.test(id) ? id : '';
+  }
+  if(kind==='Job') return /^[\d\s:/.-]+$/.test(text) ? '' : text.replace(/\s+/g,' ');
+  const pieces=text.match(/^(\d{4})(?:(\d{2})(\d{2})|\s*[.\-/년]\s*(\d{1,2})\s*[.\-/월]\s*(\d{1,2}))(?!\d)/);
+  if(!pieces) return '';
+  const y=+pieces[1],m=+(pieces[2]||pieces[4]),d=+(pieces[3]||pieces[5]);
+  const date=new Date(Date.UTC(y,m-1,d));
+  return y>=2000 && y<=2200 && date.getUTCMonth()===m-1 && date.getUTCDate()===d ? date.toISOString().slice(0,10) : '';
  }
- function valueNear(label) {
-   const id = label.getAttribute('for');
-   if (id) {
-     const direct=valueOf(document.getElementById(id));
-     if(direct) return [direct];
-   }
-   const contained=candidates(label,false);
-   if (contained.length) return contained;
-   const heading=normalize(label.innerText || '');
-   for (let item=label, steps=0; item && steps<3; item=item.parentElement,steps++) {
-     const adjacent=item.nextElementSibling;
-     if (adjacent) return candidates(adjacent,adjacent.matches('dd,td,[data-value]'));
-     // Only climb through wrappers that contain this label alone.
-     if (normalize(item.parentElement?.innerText || '') !== heading) break;
-   }
-   return [];
+ function inside(root,node){return node===root || root.contains(node);}
+ function linked(label,scope){
+  const doc=label.ownerDocument;
+  const id=label.getAttribute('for');
+  const target=label.control || (id && doc.getElementById(id));
+  if(target && inside(scope,target) && isControl(target)) return [target];
+  if(!label.id) return [];
+  return [...scope.querySelectorAll('[aria-labelledby]')].filter(node=>isControl(node) && node.getAttribute('aria-labelledby').split(/\s+/).includes(label.id));
  }
- const layers=[...document.querySelectorAll('[role=dialog],.el-dialog,.ant-modal,.modal.show')].filter(visible);
- const scope=layers.length ? layers[layers.length-1] : document;
- const result={};
- const labels=[...scope.querySelectorAll('label,th,dt,span,div')].filter(node =>
-   visible(node) && node.childElementCount<3 && (node.innerText || '').length<=28);
- for(const [name,alternatives] of Object.entries(fields)){
-   const values = new Set();
-   for(const label of labels){
-     const heading=normalize(label.innerText || '');
-     if(!alternatives.includes(heading)) continue;
-     if(label.matches('div,span') && (label.querySelector(controls) ||
-       [...label.querySelectorAll('label,th,dt,span,div')].some(child => normalize(child.innerText || '')===heading))) continue;
-     for(const value of valueNear(label)){
-       if(name==='Date' && !/^\d{4}(?:\d{4}|\s*[.\-/년]\s*\d{1,2}\s*[.\-/월]\s*\d{1,2})/.test(value)) continue;
-       values.add(value);
-     }
-   }
-   result[name]=values.size===1 ? [...values][0] : '';
+ function unique(values){
+  const distinct=[...new Set(values.filter(Boolean))];
+  return distinct.length===1 ? distinct[0] : '';
  }
- return result;
+ function paired(label,kind,scope,labels,allControls){
+  const targets=linked(label,scope);
+  if(targets.length) return [unique(targets.map(node=>valueOf(node,kind))),5];
+  const found=[...label.querySelectorAll(controls)].filter(isControl);
+  if(found.length) return [unique(found.map(node=>valueOf(node,kind))),5];
+  for(let item=label,depth=0;item && item!==scope && depth<5;item=item.parentElement,depth++){
+   const adjacent=item.nextElementSibling;
+   if(adjacent){
+    if(labels.some(other=>other!==label && inside(adjacent,other))) break;
+    const inputs=[adjacent,...adjacent.querySelectorAll(controls)].filter(isControl);
+    if(inputs.length) return [unique(inputs.map(node=>valueOf(node,kind))),4];
+    if(adjacent.matches('dd,td,[class*=value]')){
+     const text=valueOf(adjacent,kind,true);
+     if(text && !names.has(normalize(text))) return [text,3];
+    }
+   }
+   const parent=item.parentElement;
+   if(!parent || parent===scope || labels.some(other=>other!==label && inside(parent,other)) ||
+      [...parent.children].some(child=>!inside(child,label) && (isControl(child) || child.querySelector(controls)))) break;
+  }
+  // CSS grid and table layouts can put the label and control in different wrappers.
+  const box=label.getBoundingClientRect(), y=(box.top+box.bottom)/2;
+  const nearest=allControls.map(node=>({node,box:node.getBoundingClientRect()})).filter(item=>{
+   const r=item.box;
+   if(r.left<box.right-2 || r.left-box.right>760 || y<r.top-7 || y>r.bottom+7) return false;
+   return !labels.some(other=>{
+    if(other===label || inside(other,label)) return false;
+    const b=other.getBoundingClientRect();
+    return b.left>=box.right-2 && b.left<r.left-1 && y>=b.top-6 && y<=b.bottom+6;
+   });
+  }).sort((a,b)=>a.box.left-b.box.left);
+  // Only accept the nearest control, including an empty one, to avoid crossing into another field.
+  return nearest.length ? [valueOf(nearest[0].node,kind),2] : ['',0];
+ }
+ function extract(scope,inDialog){
+  const labels=[...scope.querySelectorAll(labelSelector)].filter(node=>{
+   const raw=node.innerText||'';
+   if(!visible(node) || raw.length>42) return false;
+   const label=normalize(raw);
+   if(!names.has(label)) return false;
+   if(node.matches('label,th,dt') && (node.control || node.getAttribute('for'))) return true;
+   if(!node.matches('label,th,dt') && node.querySelector(controls)) return false;
+   return ![...node.children].some(child=>normalize(child.innerText)===label);
+  });
+  const allControls=[...scope.querySelectorAll(controls)].filter(node=>isControl(node)&&visible(node));
+  const titled=allControls.map(node=>({
+   node,kind:names.get(normalize(node.getAttribute('aria-label')||node.getAttribute('placeholder')||node.getAttribute('title')))
+  })).filter(item=>item.kind);
+  const labelKinds=new Set([...labels.map(node=>names.get(normalize(node.innerText))),...titled.map(item=>item.kind)]);
+  if(labelKinds.size<2) return null;
+  const result={Rank:(inDialog?100:0),Permit:'',Job:'',Date:''};
+  let count=0;
+  for(const kind of keys){
+   const values=labels.filter(node=>names.get(normalize(node.innerText))===kind)
+    .map(node=>paired(node,kind,scope,labels,allControls))
+    .concat(titled.filter(item=>item.kind===kind).map(item=>[valueOf(item.node,kind),5]))
+    .filter(([value])=>value);
+   const best=values.reduce((rank,[,weight])=>Math.max(rank,weight),0);
+   const threshold=best>=4 ? 4 : best;
+   result[kind]=unique(values.filter(([,weight])=>weight>=threshold).map(([value])=>value));
+   if(result[kind]){ count++; result.Rank+=best; }
+  }
+  result.Rank+=count*20;
+  return count ? result : null;
+ }
+ const results=[];
+ const seen=new Set();
+ function visit(doc,depth,authorizedParent=false){
+  if(!doc || depth>5 || seen.has(doc)) return;
+  if(doc.visibilityState==='hidden' || (doc.defaultView?.frameElement && !visible(doc.defaultView.frameElement))) return;
+  const origin=doc.location?.origin, host=doc.location?.hostname;
+  const approved=origin===context.Origin ||
+   (context.AllowKzFrames && doc.location?.protocol==='https:' && host?.endsWith('.koreazinc.co.kr'));
+  if(!approved && !(authorizedParent && doc.location?.protocol==='about:')) return;
+  seen.add(doc);
+  const dialogs=[...doc.querySelectorAll(modal)].filter(visible);
+  // An unrelated open dialog must not hide a permit form.
+  for(const scope of [...dialogs,doc.body]){
+   if(!scope) continue;
+   const values=extract(scope,dialogs.includes(scope));
+   if(values) results.push(values);
+  }
+  for(const frame of doc.querySelectorAll('iframe,frame')){
+   if(!visible(frame)) continue;
+   try { visit(frame.contentDocument,depth+1,true); } catch {}
+  }
+ }
+ visit(document,0);
+ return results;
 })()
 '@
- $task = $view.CoreWebView2.ExecuteScriptAsync($readScript)
+ $readScript = $readScript.Replace('PERMIT_CONTEXT_JSON',$context)
+ $tasks = [Collections.Generic.List[object]]::new()
+ $tasks.Add($view.CoreWebView2.ExecuteScriptAsync($readScript))
+ foreach ($frame in @($view.Tag.PermitFrames.ToArray())) {
+  try { if (!$frame.IsDestroyed()) { $tasks.Add($frame.ExecuteScriptAsync($readScript)) } } catch {}
+ }
  $clock = [Diagnostics.Stopwatch]::StartNew()
- while (!$task.IsCompleted -and $clock.ElapsedMilliseconds -lt 4000) {
+ while (($tasks | Where-Object { !$_.IsCompleted } | Select-Object -First 1) -and $clock.ElapsedMilliseconds -lt 4000) {
   [Windows.Forms.Application]::DoEvents()
   Start-Sleep -Milliseconds 15
  }
- if (!$task.IsCompleted) { throw '페이지가 응답하지 않습니다. 잠시 후 다시 읽거나 직접 입력하세요.' }
  if ($view -ne $script:activeWeb -or $source -ne [string]$view.Source) { throw '페이지가 바뀌었습니다. 현재 허가서 화면에서 다시 읽어 주세요.' }
- $fields = ConvertFrom-Json ($task.GetAwaiter().GetResult())
+ $results = @(foreach ($task in $tasks) {
+  if (!$task.IsCompleted -or $task.IsFaulted -or $task.IsCanceled) { continue }
+  try {
+   $decoded = ConvertFrom-Json ($task.GetAwaiter().GetResult())
+   foreach ($candidate in @($decoded)) { if ($candidate -and $candidate.Rank) { $candidate } }
+  } catch {}
+ })
+ if (!$results.Count) {
+  $comparison.Status.Text = '허가서 항목을 찾지 못했습니다. 허가서 상세를 열고 다시 읽어 주세요.'
+  $tooltips.SetToolTip($comparison.Status,$comparison.Status.Text)
+  return
+ }
+ $rank = ($results | Measure-Object -Property Rank -Maximum).Maximum
+ $best = @($results | Where-Object Rank -eq $rank)
+ $fields = @{}
+ foreach ($name in @('Permit','Job','Date')) {
+  $values = @($best | ForEach-Object { $_.$name } | Where-Object { $_ } | Select-Object -Unique)
+  if ($values.Count -eq 1) { $fields[$name] = [string]$values[0] }
+ }
  $comparison.View = $view
  $comparison.Url = $source
  $comparison.Permit.Text = [string]$fields.Permit
  $comparison.Job.Text = [string]$fields.Job
  $date = Convert-PermitDate ([string]$fields.Date)
  $comparison.Date.Text = if ($date) { $date.ToString('yyyy-MM-dd') } else { '' }
- $comparison.Status.Text = if ($fields.Permit -and $fields.Job -and $date) { '웹페이지에서 읽었습니다. 표시된 값을 확인하세요.' }
-                           else { '읽히지 않은 칸은 왼쪽 허가서를 보고 입력하세요.' }
+ $missing = @(if (!$fields.Permit) {'허가번호'}; if (!$fields.Job) {'작업명'}; if (!$date) {'작업일'})
+ $comparison.Status.Text = if (!$missing.Count) { '허가서 읽기 완료 · JSA 파일을 선택하면 대조합니다.' }
+                           elseif ($missing.Count -lt 3) { '허가서 일부 읽음 · 확인 필요: '+($missing -join ', ') }
+                           else { '허가서 후보가 여러 개입니다. 상세 화면을 하나만 열고 다시 읽어 주세요.' }
+ $tooltips.SetToolTip($comparison.Status,$comparison.Status.Text)
  Update-PermitJsaPanel $comparison
 }
 
@@ -2546,6 +2677,7 @@ function Show-PermitJsaPanel {
  $form.Controls.Add($panel)
  $form.Controls.SetChildIndex($panel,1)
  $form.PerformLayout()
+ Update-PermitJsaPanel $comparison
 }
 
 function Close-WorkSuggestions($suggestionUi) {
@@ -3707,7 +3839,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.5'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.6'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
