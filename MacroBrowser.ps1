@@ -159,7 +159,7 @@ if(-not $personalInfo){$personalInfo=[pscustomobject]@{Name='';Phone='';Email=''
 $form=New-Object Windows.Forms.Form
 $form.Text='개인 매크로 브라우저'
 $form.ClientSize=New-Object Drawing.Size(1440,900)
-$form.MinimumSize=New-Object Drawing.Size(1000,650)
+$form.MinimumSize=New-Object Drawing.Size(780,460)
 $form.StartPosition='CenterScreen'
 $form.Font=New-Object Drawing.Font('Malgun Gothic',9)
 $form.BackColor='#F3F6FA'
@@ -686,11 +686,20 @@ $foldButton.Add_Click({
  }
 })
 
+$browserViewport = New-Object Windows.Forms.Panel
+$browserViewport.Dock = 'Fill'
+$browserViewport.AutoScroll = $true
+$browserViewport.AccessibleName = '웹페이지 가로 및 세로 스크롤'
+$form.Controls.Add($browserViewport)
+$browserCanvas = New-Object Windows.Forms.Panel
+$browserCanvas.Anchor = 'Top,Left'
+$browserCanvas.Margin = [Windows.Forms.Padding]::Empty
+$browserViewport.Controls.Add($browserCanvas)
 $web = New-Object Microsoft.Web.WebView2.WinForms.WebView2
 $web.Dock = 'Fill'
-$form.Controls.Add($web)
+$browserCanvas.Controls.Add($web)
 # Docking is applied from the back to the front of the control collection.
-$form.Controls.SetChildIndex($web, 0)
+$form.Controls.SetChildIndex($browserViewport, 0)
 $form.Controls.SetChildIndex($foldBar, 1)
 $form.Controls.SetChildIndex($top, 2)
 $form.Controls.SetChildIndex($ribbon, 3)
@@ -700,7 +709,41 @@ $script:gptWeb = $null
 $script:gptInitializing = $false
 $script:gptPendingUrl = ''
 $script:homeHtml=''
+$script:desktopPageViewport = $false
 function Convert-Url([string]$s){$s=$s.Trim();if($s -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://'){$s='https://'+$s};$u=$null;if(-not[Uri]::TryCreate($s,[UriKind]::Absolute,[ref]$u)-or$u.Scheme -notin @('https','http')){throw '웹 주소를 확인하세요.'};return $u.AbsoluteUri}
+
+function Resize-BrowserCanvas {
+ # Desktop pages can size fixed-height content using the WebView viewport.
+ $minimum = [Drawing.Size]::Empty
+ if ($script:desktopPageViewport) { $minimum = [Drawing.Size]::new(1440,800) }
+ $width = $browserViewport.Width
+ $height = $browserViewport.Height
+ $verticalBarWidth = [Windows.Forms.SystemInformation]::VerticalScrollBarWidth
+ $horizontalBarHeight = [Windows.Forms.SystemInformation]::HorizontalScrollBarHeight
+ $vertical = $minimum.Height -gt $height
+ $horizontal = $minimum.Width -gt ($width - [int]$vertical * $verticalBarWidth)
+ $vertical = $minimum.Height -gt ($height - [int]$horizontal * $horizontalBarHeight)
+ $canvasWidth = [Math]::Max($minimum.Width, $width - [int]$vertical * $verticalBarWidth)
+ $canvasHeight = [Math]::Max($minimum.Height, $height - [int]$horizontal * $horizontalBarHeight)
+ $browserViewport.SuspendLayout()
+ try {
+  $browserViewport.AutoScrollMinSize = $minimum
+  $browserCanvas.Size = [Drawing.Size]::new($canvasWidth,$canvasHeight)
+ } finally { $browserViewport.ResumeLayout($true) }
+}
+
+function Set-BrowserPageViewport([string]$url) {
+ $uri = $null
+ $desktopPage = ($script:activeWeb -eq $web -and
+  [Uri]::TryCreate($url,[UriKind]::Absolute,[ref]$uri) -and $uri.Scheme -in @('http','https'))
+ if ($desktopPage -eq $script:desktopPageViewport) { return }
+ $script:desktopPageViewport = $desktopPage
+ Resize-BrowserCanvas
+ $browserViewport.AutoScrollPosition = [Drawing.Point]::Empty
+}
+
+$browserViewport.Add_SizeChanged({ Resize-BrowserCanvas })
+Resize-BrowserCanvas
 
 function Set-ActiveWebView($view) {
  if ($script:activeWeb -ne $view) {
@@ -709,11 +752,13 @@ function Set-ActiveWebView($view) {
   $view.Show()
  }
  if ($view.Source) { $address.Text = $view.Source.AbsoluteUri }
+ Set-BrowserPageViewport ([string]$view.Source)
 }
 
 function Navigate-PrivatePage([string]$url) {
  $script:gptPendingUrl = ''
  Set-ActiveWebView $web
+ Set-BrowserPageViewport $url
  $web.CoreWebView2.Navigate($url)
 }
 
@@ -746,8 +791,8 @@ function Open-GptPage([string]$url) {
  $properties.Language = 'ko-KR'
  $properties.IsInPrivateModeEnabled = $false
  $view.CreationProperties = $properties
- $form.Controls.Add($view)
- $form.Controls.SetChildIndex($view,0)
+ $browserCanvas.Controls.Add($view)
+ $browserCanvas.Controls.SetChildIndex($view,0)
  $view.add_NavigationCompleted({
   if ($script:activeWeb -eq $script:gptWeb -and $script:gptWeb.Source) {
    $address.Text = $script:gptWeb.Source.AbsoluteUri
@@ -1281,7 +1326,18 @@ function Fill-Profile {
 $addMacro.Add_Click({Edit-Macro -1});$addPhrase.Add_Click({Edit-Phrase -1});$search.Add_TextChanged({Render-Phrases})
 $web.add_NavigationCompleted({if($script:activeWeb -eq $web -and $web.Source){$address.Text=$web.Source.AbsoluteUri}})
 $web.add_CoreWebView2InitializationCompleted({
- if($web.CoreWebView2){$web.CoreWebView2.Settings.AreDefaultContextMenusEnabled=$true;$web.CoreWebView2.add_WebMessageReceived({param($sender,$args);$msg=$args.TryGetWebMessageAsString();if($msg -match '^https?://'){Navigate $msg}});$web.CoreWebView2.NavigateToString($script:homeHtml)}
+ if (!$web.CoreWebView2) { return }
+ $web.CoreWebView2.Settings.AreDefaultContextMenusEnabled = $true
+ $web.CoreWebView2.add_WebMessageReceived({
+  param($sender,$message)
+  $msg = $message.TryGetWebMessageAsString()
+  if ($msg -match '^https?://') { Navigate $msg }
+ })
+ $web.CoreWebView2.add_NavigationStarting({
+  param($sender,$navigation)
+  if ($script:activeWeb -eq $web) { Set-BrowserPageViewport $navigation.Uri }
+ })
+ $web.CoreWebView2.NavigateToString($script:homeHtml)
 })
 $back.Add_Click({$core=$script:activeWeb.CoreWebView2;if($core -and $core.CanGoBack){$core.GoBack()}})
 $forward.Add_Click({$core=$script:activeWeb.CoreWebView2;if($core -and $core.CanGoForward){$core.GoForward()}})
@@ -1289,6 +1345,7 @@ $refresh.Add_Click({$core=$script:activeWeb.CoreWebView2;if($core){$core.Reload(
 $homeButton.Add_Click({
  $script:gptPendingUrl = ''
  Set-ActiveWebView $web
+ Set-BrowserPageViewport 'about:blank'
  if ($web.CoreWebView2) { $web.CoreWebView2.NavigateToString($script:homeHtml) }
 })
 $go.Add_Click({Navigate $address.Text});$address.Add_KeyDown({if($_.KeyCode-eq'Enter'){Navigate $address.Text}})
@@ -1302,7 +1359,7 @@ function Check-Update {
  try {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $m=Invoke-RestMethod "$baseUrl/update.json" -TimeoutSec 10
-  if([version]$m.version -le [version]'2.6.4'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.6.5'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
    [pscustomobject]@{Name='home.html'; Path=(Join-Path $root 'home.html'); Hash=$m.homeSha}
