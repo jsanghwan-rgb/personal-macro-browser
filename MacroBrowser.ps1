@@ -742,6 +742,74 @@ function Set-BrowserPageViewport([string]$url) {
  $browserViewport.AutoScrollPosition = [Drawing.Point]::Empty
 }
 
+function Move-BrowserViewport([string]$axis,[int]$amount) {
+ if (!$script:desktopPageViewport -or $script:activeWeb -ne $web -or !$amount) { return }
+ $position = $browserViewport.AutoScrollPosition
+ $x = -$position.X
+ $y = -$position.Y
+ if ($axis -eq 'x' -and $browserViewport.HorizontalScroll.Visible) {
+  $max = [Math]::Max(0,$browserCanvas.Width - $browserViewport.ClientSize.Width)
+  $x = [Math]::Max(0,[Math]::Min($max,$x + $amount))
+ } elseif ($axis -eq 'y' -and $browserViewport.VerticalScroll.Visible) {
+  $max = [Math]::Max(0,$browserCanvas.Height - $browserViewport.ClientSize.Height)
+  $y = [Math]::Max(0,[Math]::Min($max,$y + $amount))
+ }
+ if ($x -ne -$position.X -or $y -ne -$position.Y) {
+  $browserViewport.AutoScrollPosition = [Drawing.Point]::new($x,$y)
+ }
+}
+
+$browserWheelScript = @'
+(() => {
+  if (!/^https?:$/.test(location.protocol)) return;
+  const mainDocument = window === window.top;
+  const pattern = /^pmb-wheel:([xy]):-?[0-9]{1,4}$/;
+  const send = message => window.chrome.webview.postMessage(message);
+
+  if (mainDocument) {
+    window.addEventListener('message', event => {
+      if (event.source && event.source !== window &&
+          typeof event.data === 'string' && pattern.test(event.data)) send(event.data);
+    });
+  }
+
+  function hasScrollRoom(node, axis, amount, root) {
+    if (!(node instanceof Element)) return false;
+    const style = getComputedStyle(node);
+    let overflow = axis === 'x' ? style.overflowX : style.overflowY;
+    if (node === root && node === document.documentElement && overflow === 'visible' && document.body) {
+      const bodyStyle = getComputedStyle(document.body);
+      overflow = axis === 'x' ? bodyStyle.overflowX : bodyStyle.overflowY;
+    }
+    if (node === root ? /^(hidden|clip)$/.test(overflow) : !/^(auto|scroll|overlay)$/.test(overflow)) {
+      return false;
+    }
+    const maximum = axis === 'x' ? node.scrollWidth - node.clientWidth : node.scrollHeight - node.clientHeight;
+    if (maximum <= 1) return false;
+    let position = axis === 'x' ? node.scrollLeft : node.scrollTop;
+    if (axis === 'x' && style.direction === 'rtl') position += maximum;
+    return amount > 0 ? position < maximum - 1 : position > 1;
+  }
+
+  window.addEventListener('wheel', event => {
+    if (!event.isTrusted || event.defaultPrevented || event.ctrlKey || event.metaKey) return;
+    const horizontal = event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY);
+    const axis = horizontal ? 'x' : 'y';
+    const amount = horizontal ? event.deltaX || event.deltaY : event.deltaY;
+    if (!Number.isFinite(amount) || amount === 0) return;
+    const root = document.scrollingElement;
+    if (event.composedPath().some(node => hasScrollRoom(node, axis, amount, root)) ||
+        hasScrollRoom(root, axis, amount, root)) return;
+    // Scrolling within the page takes priority. Forward only the remaining wheel direction.
+    const scale = event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? 600 : 1;
+    const pixels = Math.sign(amount) * Math.min(1000, Math.max(1, Math.round(Math.abs(amount) * scale)));
+    const message = 'pmb-wheel:' + axis + ':' + pixels;
+    if (mainDocument) send(message);
+    else window.top.postMessage(message, '*');
+  }, { passive: true });
+})();
+'@
+
 $browserViewport.Add_SizeChanged({ Resize-BrowserCanvas })
 Resize-BrowserCanvas
 
@@ -1330,7 +1398,11 @@ $web.add_CoreWebView2InitializationCompleted({
  $web.CoreWebView2.Settings.AreDefaultContextMenusEnabled = $true
  $web.CoreWebView2.add_WebMessageReceived({
   param($sender,$message)
-  $msg = $message.TryGetWebMessageAsString()
+  try { $msg = $message.TryGetWebMessageAsString() } catch { return }
+  if ($msg -match '^pmb-wheel:([xy]):(-?[0-9]{1,4})$') {
+   Move-BrowserViewport $Matches[1] ([int]$Matches[2])
+   return
+  }
   if ($msg -match '^https?://') { Navigate $msg }
  })
  $web.CoreWebView2.add_NavigationStarting({
@@ -1359,7 +1431,7 @@ function Check-Update {
  try {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $m=Invoke-RestMethod "$baseUrl/update.json" -TimeoutSec 10
-  if([version]$m.version -le [version]'2.6.5'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.6.6'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
    [pscustomobject]@{Name='home.html'; Path=(Join-Path $root 'home.html'); Hash=$m.homeSha}
@@ -1426,6 +1498,9 @@ $form.WindowState='Maximized'
 $init=$web.EnsureCoreWebView2Async($null)
 while(-not $init.IsCompleted){[Windows.Forms.Application]::DoEvents();Start-Sleep -Milliseconds 15}
 [void]$init.GetAwaiter().GetResult()
+$wheelScriptRegistration = $web.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync($browserWheelScript)
+while (!$wheelScriptRegistration.IsCompleted) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 15 }
+[void]$wheelScriptRegistration.GetAwaiter().GetResult()
 $form.Add_Shown({Start-PaletteHotkey;Check-Update})
 $form.Add_FormClosed({
  if ($null -ne $script:paletteHotkey) { $script:paletteHotkey.Dispose() }
