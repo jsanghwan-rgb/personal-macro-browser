@@ -11,6 +11,7 @@ trap {
 $folder=Join-Path $root 'App'
 $macroFile=Join-Path $root 'macros.vault'
 $phraseFile=Join-Path $root 'phrases.vault'
+$zoomFile=Join-Path $root 'site-zoom.vault'
 $profileFile=Join-Path $root 'profile.vault'
 $settingsFile=Join-Path $root 'settings.json'
 $backupFolder=Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PersonalMacroBrowserBackups'
@@ -153,6 +154,12 @@ if($storedRows.Count -gt 0 -and $macros.Count -eq 0){
  }
 }
 $phrases=Load-Json $phraseFile (Join-Path $root 'phrases.json')
+$script:siteZoom = @{}
+try {
+ foreach ($entry in (Load-Json $zoomFile $null)) {
+  if ($entry.Host -and $entry.Factor -ge 0.5 -and $entry.Factor -le 2) { $script:siteZoom[[string]$entry.Host] = [double]$entry.Factor }
+ }
+} catch {}
 $personalInfo=@(Load-Json $profileFile (Join-Path $root 'profile.json'))|Select-Object -First 1
 if(-not $personalInfo){$personalInfo=[pscustomobject]@{Name='';Phone='';Email='';Address=''}}
 [Windows.Forms.Application]::EnableVisualStyles()
@@ -596,6 +603,13 @@ foreach ($workForm in $workForms) {
  $folderItem.Tag = $workForm
  $folderItem.Add_Click({ param($sender,$eventArgs) Open-WorkForm $sender.Tag -OpenFolder })
  $button.ContextMenuStrip = $menu
+ if ($workForm.Key -eq 'jsa') {
+  $compareItem = $menu.Items.Add('JSA 수정 전후 비교')
+  $compareItem.Add_Click({ Show-JsaComparison })
+  $compareButton = New-RibbonItem 'JSA 비교' 0xE8AB $ribbon
+  $compareButton.SetBounds(($workButtonX+140),32,88,26)
+  $compareButton.Add_Click({ Show-JsaComparison })
+ }
  if ($workForm.Key -eq 'jsa' -and (Get-Command Open-JsaChat -ErrorAction SilentlyContinue)) {
   $gptButton = New-RibbonItem 'GPT' 0xE8BD $ribbon
   $gptButton.SetBounds(($workButtonX+68),32,68,26)
@@ -686,6 +700,34 @@ $foldButton.Add_Click({
  }
 })
 
+$tabBar = New-Object Windows.Forms.Panel
+$tabBar.Dock = 'Top'
+$tabBar.Height = 33
+$tabBar.BackColor = '#edf2f6'
+$form.Controls.Add($tabBar)
+$newTabButton = New-Button '+' $tabBar 6 3 32 27
+$newTabButton.AccessibleName = '새 탭'
+$tooltips.SetToolTip($newTabButton,'새 탭 열기')
+$closeTabButton = New-Button '×' $tabBar 42 3 30 27
+$closeTabButton.AccessibleName = '현재 탭 닫기'
+$tooltips.SetToolTip($closeTabButton,'현재 탭 닫기')
+$tabs = New-Object Windows.Forms.TabControl
+$tabs.Appearance = 'Buttons'
+$tabs.SizeMode = 'Fixed'
+$tabs.ItemSize = [Drawing.Size]::new(138,26)
+$tabs.SetBounds(76,2,($form.ClientSize.Width-306),31)
+$tabs.AccessibleName = '업무 탭'
+$tabBar.Controls.Add($tabs)
+$tabs.Anchor = 'Top,Left,Right'
+$captureButton = New-Button '영역 캡처' $tabBar ($form.ClientSize.Width-224) 3 82 27
+$zoomDownButton = New-Button '−' $tabBar ($form.ClientSize.Width-138) 3 30 27
+$zoomResetButton = New-Button '100%' $tabBar ($form.ClientSize.Width-104) 3 60 27
+$zoomUpButton = New-Button '+' $tabBar ($form.ClientSize.Width-40) 3 32 27
+foreach ($button in @($captureButton,$zoomDownButton,$zoomResetButton,$zoomUpButton)) { $button.Anchor = 'Top,Right' }
+$tooltips.SetToolTip($zoomResetButton,'현재 사이트 배율 초기화')
+$tooltips.SetToolTip($zoomDownButton,'현재 사이트 축소')
+$tooltips.SetToolTip($zoomUpButton,'현재 사이트 확대')
+
 $browserViewport = New-Object Windows.Forms.Panel
 $browserViewport.Dock = 'Fill'
 $browserViewport.AutoScroll = $true
@@ -700,11 +742,14 @@ $web.Dock = 'Fill'
 $browserCanvas.Controls.Add($web)
 # Docking is applied from the back to the front of the control collection.
 $form.Controls.SetChildIndex($browserViewport, 0)
-$form.Controls.SetChildIndex($foldBar, 1)
-$form.Controls.SetChildIndex($top, 2)
-$form.Controls.SetChildIndex($ribbon, 3)
+$form.Controls.SetChildIndex($tabBar, 1)
+$form.Controls.SetChildIndex($foldBar, 2)
+$form.Controls.SetChildIndex($top, 3)
+$form.Controls.SetChildIndex($ribbon, 4)
 $webProfilePath=Join-Path $env:TEMP ('MacroBrowser-'+[Guid]::NewGuid().ToString('N'))
 $script:activeWeb = $web
+$script:lastPrivateWeb = $web
+$script:switchingTab = $false
 $script:gptWeb = $null
 $script:gptInitializing = $false
 $script:gptPendingUrl = ''
@@ -734,7 +779,7 @@ function Resize-BrowserCanvas {
 
 function Set-BrowserPageViewport([string]$url) {
  $uri = $null
- $desktopPage = ($script:activeWeb -eq $web -and
+ $desktopPage = ($script:activeWeb -ne $script:gptWeb -and
   [Uri]::TryCreate($url,[UriKind]::Absolute,[ref]$uri) -and $uri.Scheme -in @('http','https'))
  if ($desktopPage -eq $script:desktopPageViewport) { return }
  $script:desktopPageViewport = $desktopPage
@@ -743,7 +788,7 @@ function Set-BrowserPageViewport([string]$url) {
 }
 
 function Move-BrowserViewport([string]$axis,[int]$amount) {
- if (!$script:desktopPageViewport -or $script:activeWeb -ne $web -or !$amount) { return }
+ if (!$script:desktopPageViewport -or !$amount) { return }
  $position = $browserViewport.AutoScrollPosition
  $x = -$position.X
  $y = -$position.Y
@@ -813,22 +858,214 @@ $browserWheelScript = @'
 $browserViewport.Add_SizeChanged({ Resize-BrowserCanvas })
 Resize-BrowserCanvas
 
+function Find-BrowserView($sender) {
+ foreach ($page in $tabs.TabPages) {
+  $view = $page.Tag
+  if ($view -eq $sender -or ($view.CoreWebView2 -and $view.CoreWebView2 -eq $sender)) { return $view }
+ }
+}
+
+function Get-ZoomHost([string]$url) {
+ $uri = $null
+ if ([Uri]::TryCreate($url,[UriKind]::Absolute,[ref]$uri) -and $uri.Scheme -in @('http','https')) { return $uri.IdnHost }
+ return ''
+}
+
+function Save-SiteZoom([string]$site,[double]$factor) {
+ if (!$site) { return }
+ if ([Math]::Abs($factor - 1) -lt 0.001) {
+  if (!$script:siteZoom.ContainsKey($site)) { return }
+  $script:siteZoom.Remove($site)
+ } else {
+  if ($script:siteZoom.ContainsKey($site) -and [Math]::Abs($script:siteZoom[$site]-$factor) -lt 0.001) { return }
+  $script:siteZoom[$site] = $factor
+ }
+ try {
+  $entries = @(foreach ($key in $script:siteZoom.Keys) { @{Host=$key;Factor=$script:siteZoom[$key]} })
+  Save-Json $zoomFile $entries
+ } catch { $tooltips.SetToolTip($zoomResetButton,'현재 배율을 저장할 수 없습니다.') }
+}
+
+function Apply-BrowserZoom($view,[string]$url) {
+ $site = Get-ZoomHost $url
+ $view.Tag.ZoomHost = $site
+ $factor = 1.0
+ if ($site -and $script:siteZoom.ContainsKey($site)) { $factor = $script:siteZoom[$site] }
+ if ([Math]::Abs($view.ZoomFactor-$factor) -gt 0.001) { $view.ZoomFactor = $factor }
+}
+
+function Sync-BrowserTab($view) {
+ if (!$view -or !$view.Tag) { return }
+ $title = [string]$view.CoreWebView2.DocumentTitle
+ if (!$title) { $title = Get-ZoomHost ([string]$view.Source) }
+ if (!$title) { $title = '새 탭' }
+ $view.Tag.Page.Text = $title.Replace('&','&&')
+ $view.Tag.Page.ToolTipText = $title
+ if ($view -eq $script:activeWeb) {
+  if ($view.Source) { $address.Text = $view.Source.AbsoluteUri }
+  $zoomResetButton.Text = ('{0:P0}' -f $view.ZoomFactor).Replace(' ','')
+ }
+}
+
+function Register-BrowserTab($view) {
+ $page = New-Object Windows.Forms.TabPage('새 탭')
+ $page.Tag = $view
+ $view.Tag = @{Page=$page;Position=[Drawing.Point]::Empty;ZoomHost='';Loading=$false}
+ [void]$tabs.TabPages.Add($page)
+ $view.add_NavigationCompleted({
+  param($sender,$eventArgs)
+  $current = Find-BrowserView $sender
+  if (!$current) { return }
+  $current.Tag.Loading = $false
+  Sync-BrowserTab $current
+ })
+ $view.CoreWebView2.add_DocumentTitleChanged({
+  param($sender,$eventArgs)
+  Sync-BrowserTab (Find-BrowserView $sender)
+ })
+ $view.add_ZoomFactorChanged({
+  param($sender,$eventArgs)
+  $current = Find-BrowserView $sender
+  if (!$current) { return }
+  if (!$current.Tag.Loading -and (Get-ZoomHost ([string]$current.Source)) -eq $current.Tag.ZoomHost -and
+      $current.ZoomFactor -ge 0.5 -and $current.ZoomFactor -le 2) {
+   Save-SiteZoom $current.Tag.ZoomHost $current.ZoomFactor
+  }
+  if ($current -eq $script:activeWeb) { $zoomResetButton.Text = ('{0:P0}' -f $current.ZoomFactor).Replace(' ','') }
+ })
+ $view.CoreWebView2.add_NavigationStarting({
+  param($sender,$navigation)
+  $current = Find-BrowserView $sender
+  if (!$current -or $navigation.Cancel) { return }
+  $current.Tag.Loading = $true
+  Apply-BrowserZoom $current $navigation.Uri
+  if ($current -eq $script:activeWeb) { Set-BrowserPageViewport $navigation.Uri }
+ })
+}
+
 function Set-ActiveWebView($view) {
- if ($script:activeWeb -ne $view) {
+ if (!$view -or !$view.Tag) { return }
+ $changed = $script:activeWeb -ne $view
+ if ($changed) {
+  $position = $browserViewport.AutoScrollPosition
+  $script:activeWeb.Tag.Position = [Drawing.Point]::new(-$position.X,-$position.Y)
   $script:activeWeb.Hide()
   $script:activeWeb = $view
   $view.Show()
  }
- if ($view.Source) { $address.Text = $view.Source.AbsoluteUri }
+ if ($view -ne $script:gptWeb) { $script:lastPrivateWeb = $view }
+ if ($tabs.SelectedTab -ne $view.Tag.Page) {
+  $script:switchingTab = $true
+  try { $tabs.SelectedTab = $view.Tag.Page } finally { $script:switchingTab = $false }
+ }
+ $closeTabButton.Enabled = $view -ne $web
+ if ($view.Source) { $address.Text = $view.Source.AbsoluteUri } else { $address.Clear() }
  Set-BrowserPageViewport ([string]$view.Source)
+ if ($changed) {
+  Apply-BrowserZoom $view ([string]$view.Source)
+  $browserViewport.AutoScrollPosition = $view.Tag.Position
+ }
+ Sync-BrowserTab $view
+}
+
+function Set-CurrentBrowserZoom([int]$direction) {
+ $view = $script:activeWeb
+ if (!$view.CoreWebView2) { return }
+ $factor = 1.0
+ if ($direction) { $factor = [Math]::Round([Math]::Max(0.5,[Math]::Min(2.0,$view.ZoomFactor+$direction*0.1)),2) }
+ $site = Get-ZoomHost ([string]$view.Source)
+ Save-SiteZoom $site $factor
+ $view.ZoomFactor = $factor
+ Sync-BrowserTab $view
 }
 
 function Navigate-PrivatePage([string]$url) {
  $script:gptPendingUrl = ''
- Set-ActiveWebView $web
+ $view = $script:lastPrivateWeb
+ Set-ActiveWebView $view
  Set-BrowserPageViewport $url
- $web.CoreWebView2.Navigate($url)
+ $view.CoreWebView2.Navigate($url)
 }
+
+function Initialize-PrivateBrowserTab($view) {
+ $properties = [Microsoft.Web.WebView2.WinForms.CoreWebView2CreationProperties]::new()
+ $properties.UserDataFolder = $webProfilePath
+ $properties.Language = 'ko-KR'
+ $properties.IsInPrivateModeEnabled = $true
+ $view.CreationProperties = $properties
+ [void]$view.Handle
+ $task = $view.EnsureCoreWebView2Async($null)
+ while (!$task.IsCompleted) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 15 }
+ [void]$task.GetAwaiter().GetResult()
+ $core = $view.CoreWebView2
+ $task = $core.AddScriptToExecuteOnDocumentCreatedAsync($browserWheelScript)
+ while (!$task.IsCompleted) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 15 }
+ [void]$task.GetAwaiter().GetResult()
+ $core.Settings.AreDefaultContextMenusEnabled = $true
+ $core.add_WebMessageReceived({
+  param($sender,$message)
+  if ($sender -ne $script:activeWeb.CoreWebView2) { return }
+  try { $msg = $message.TryGetWebMessageAsString() } catch { return }
+  if ($msg -match '^pmb-wheel:([xy]):(-?[0-9]{1,4})$') {
+   Move-BrowserViewport $Matches[1] ([int]$Matches[2])
+   return
+  }
+  if ($msg -match '^https?://') { Navigate $msg }
+ })
+ $core.add_NewWindowRequested({
+  param($sender,$request)
+  if ($request.Uri -notmatch '^https?://') { return }
+  $request.Handled = $true
+  if (!$request.IsUserInitiated) { return }
+  [void]$form.BeginInvoke([Action[string]]{ param($url) Open-BrowserTab $url },[object[]]@($request.Uri))
+ })
+ Register-BrowserTab $view
+}
+
+function Open-BrowserTab([string]$url = '') {
+ if (!$newTabButton.Enabled) { return }
+ if ($url -and ([Uri]$url).Host -in @('chatgpt.com','chat.openai.com')) { Navigate $url; return }
+ $newTabButton.Enabled = $false
+ $view = New-Object Microsoft.Web.WebView2.WinForms.WebView2
+ $view.Dock = 'Fill'
+ $view.Hide()
+ $browserCanvas.Controls.Add($view)
+ try {
+  Initialize-PrivateBrowserTab $view
+  Set-ActiveWebView $view
+  if ($url) { Navigate $url } else { $view.CoreWebView2.NavigateToString($script:homeHtml) }
+ } catch {
+  if ($view -ne $script:activeWeb) {
+   if ($view.Tag) { $tabs.TabPages.Remove($view.Tag.Page); $view.Tag.Page.Dispose() }
+   $view.Dispose()
+  }
+  [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'새 탭')
+ } finally { $newTabButton.Enabled = $true }
+}
+
+function Close-BrowserTab {
+ $view = $script:activeWeb
+ if (!$view.Tag -or $view -eq $web) { return }
+ if ($view -eq $script:lastPrivateWeb) { $script:lastPrivateWeb = $web }
+ $target = $script:lastPrivateWeb
+ Set-ActiveWebView $target
+ $page = $view.Tag.Page
+ $tabs.TabPages.Remove($page)
+ $page.Dispose()
+ if ($view -eq $script:gptWeb) { $script:gptWeb = $null }
+ $view.Dispose()
+}
+
+$tabs.ShowToolTips = $true
+$tabs.Add_SelectedIndexChanged({
+ if (!$script:switchingTab -and $tabs.SelectedTab -and $tabs.SelectedTab.Tag) { Set-ActiveWebView $tabs.SelectedTab.Tag }
+})
+$newTabButton.Add_Click({ Open-BrowserTab })
+$closeTabButton.Add_Click({ Close-BrowserTab })
+$zoomDownButton.Add_Click({ Set-CurrentBrowserZoom -1 })
+$zoomResetButton.Add_Click({ Set-CurrentBrowserZoom 0 })
+$zoomUpButton.Add_Click({ Set-CurrentBrowserZoom 1 })
+$captureButton.Add_Click({ Show-BrowserCapture })
 
 function Test-GptProfilePage([string]$url) {
  $uri = $null
@@ -861,11 +1098,6 @@ function Open-GptPage([string]$url) {
  $view.CreationProperties = $properties
  $browserCanvas.Controls.Add($view)
  $browserCanvas.Controls.SetChildIndex($view,0)
- $view.add_NavigationCompleted({
-  if ($script:activeWeb -eq $script:gptWeb -and $script:gptWeb.Source) {
-   $address.Text = $script:gptWeb.Source.AbsoluteUri
-  }
- })
  $view.add_CoreWebView2InitializationCompleted({
   param($sender,$eventArgs)
   $script:gptInitializing = $false
@@ -891,6 +1123,7 @@ function Open-GptPage([string]$url) {
    if ((Test-GptProfilePage $request.Uri) -or $request.Uri -match '^blob:') { $coreView.Navigate($request.Uri) }
    elseif ($request.Uri -match '^https?://') { Navigate-PrivatePage $request.Uri }
   })
+  Register-BrowserTab $sender
   if ($target) { Open-GptPage $target }
  })
  try {
@@ -916,6 +1149,322 @@ function Navigate($url) {
   } else { Navigate-PrivatePage $absolute }
  } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'주소 확인') }
 }
+function Get-CaptureImageBounds($picture,$bitmap) {
+ $scale = [Math]::Min($picture.ClientSize.Width/[double]$bitmap.Width,$picture.ClientSize.Height/[double]$bitmap.Height)
+ $width = [int][Math]::Floor($bitmap.Width*$scale)
+ $height = [int][Math]::Floor($bitmap.Height*$scale)
+ return [Drawing.Rectangle]::new([int][Math]::Floor(($picture.ClientSize.Width-$width)/2),
+  [int][Math]::Floor(($picture.ClientSize.Height-$height)/2),$width,$height)
+}
+
+function Get-CapturePoint($eventArgs,$bounds) {
+ return [Drawing.Point]::new([Math]::Min($bounds.Right,[Math]::Max($bounds.Left,$eventArgs.X)),
+  [Math]::Min($bounds.Bottom,[Math]::Max($bounds.Top,$eventArgs.Y)))
+}
+
+function Show-BrowserCapture {
+ $view = $script:activeWeb
+ if (!$view.CoreWebView2 -or !$captureButton.Enabled) { return }
+ $captureButton.Enabled = $false
+ $stream = [IO.MemoryStream]::new()
+ $bitmap = $null
+ $dialog = $null
+ try {
+  $task = $view.CoreWebView2.CapturePreviewAsync([Microsoft.Web.WebView2.Core.CoreWebView2CapturePreviewImageFormat]::Png,$stream)
+  while (!$task.IsCompleted) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 15 }
+  [void]$task.GetAwaiter().GetResult()
+  $stream.Position = 0
+  $image = [Drawing.Image]::FromStream($stream)
+  try { $bitmap = [Drawing.Bitmap]::new($image) } finally { $image.Dispose() }
+
+  $dialog = New-Object Windows.Forms.Form
+  $dialog.Text = '웹페이지 영역 캡처'
+  $dialog.StartPosition = 'CenterParent'
+  $dialog.FormBorderStyle = 'FixedDialog'
+  $dialog.MaximizeBox = $false
+  $dialog.MinimizeBox = $false
+  $dialog.Font = $form.Font
+  $area = [Windows.Forms.Screen]::FromControl($form).WorkingArea
+  $width = [Math]::Min(1020,$area.Width-50)
+  $height = [Math]::Min(760,$area.Height-70)
+  $dialog.ClientSize = [Drawing.Size]::new($width,$height)
+  $hint = New-Object Windows.Forms.Label
+  $hint.Text = '캡처할 영역을 드래그하세요.'
+  $hint.SetBounds(10,10,$width-20,21)
+  $dialog.Controls.Add($hint)
+  $picture = New-Object Windows.Forms.PictureBox
+  $picture.SetBounds(10,35,$width-20,$height-82)
+  $picture.Image = $bitmap
+  $picture.SizeMode = 'Zoom'
+  $picture.Cursor = [Windows.Forms.Cursors]::Cross
+  $picture.BackColor = '#EAF0F5'
+  $dialog.Controls.Add($picture)
+  $save = New-Button 'PNG 저장' $dialog ($width-120) ($height-38) 110 29 '#186751' 'White'
+  $copy = New-Button '복사' $dialog ($width-208) ($height-38) 82 29
+  $save.Enabled = $false
+  $copy.Enabled = $false
+  $bounds = Get-CaptureImageBounds $picture $bitmap
+  $state = @{Pressed=$false;Start=[Drawing.Point]::Empty;Selection=[Drawing.Rectangle]::Empty}
+  $picture.Add_MouseDown({
+   param($sender,$e)
+   if ($e.Button -ne 'Left' -or !$bounds.Contains($e.Location)) { return }
+   $state.Pressed = $true
+   $state.Start = Get-CapturePoint $e $bounds
+   $state.Selection = [Drawing.Rectangle]::Empty
+   $save.Enabled = $false
+   $copy.Enabled = $false
+   $picture.Capture = $true
+   $picture.Invalidate()
+  })
+  $picture.Add_MouseMove({
+   param($sender,$e)
+   if (!$state.Pressed) { return }
+   $point = Get-CapturePoint $e $bounds
+   $state.Selection = [Drawing.Rectangle]::FromLTRB([Math]::Min($point.X,$state.Start.X),
+    [Math]::Min($point.Y,$state.Start.Y),[Math]::Max($point.X,$state.Start.X),[Math]::Max($point.Y,$state.Start.Y))
+   $picture.Invalidate()
+  })
+  $picture.Add_MouseUp({
+   param($sender,$e)
+   if (!$state.Pressed -or $e.Button -ne 'Left') { return }
+   $state.Pressed = $false
+   $picture.Capture = $false
+   $save.Enabled = $state.Selection.Width -gt 0 -and $state.Selection.Height -gt 0
+   $copy.Enabled = $save.Enabled
+  })
+  $picture.Add_Paint({
+   param($sender,$e)
+   if ($state.Selection.IsEmpty) { return }
+   $pen = [Drawing.Pen]::new([Drawing.Color]::FromArgb(0,106,190),2)
+   try { $e.Graphics.DrawRectangle($pen,$state.Selection) } finally { $pen.Dispose() }
+  })
+  $save.Tag = 'Save'
+  $copy.Tag = 'Copy'
+  $complete = {
+   param($sender,$e)
+   try {
+    $selection = $state.Selection
+    $left = [int][Math]::Floor(($selection.Left-$bounds.Left)*$bitmap.Width/[double]$bounds.Width)
+    $top = [int][Math]::Floor(($selection.Top-$bounds.Top)*$bitmap.Height/[double]$bounds.Height)
+    $right = [int][Math]::Ceiling(($selection.Right-$bounds.Left)*$bitmap.Width/[double]$bounds.Width)
+    $bottom = [int][Math]::Ceiling(($selection.Bottom-$bounds.Top)*$bitmap.Height/[double]$bounds.Height)
+    $region = [Drawing.Rectangle]::FromLTRB($left,$top,[Math]::Min($right,$bitmap.Width),[Math]::Min($bottom,$bitmap.Height))
+    $crop = $bitmap.Clone($region,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    try {
+     if ($sender.Tag -eq 'Copy') {
+      [Windows.Forms.Clipboard]::SetImage($crop)
+      $hint.Text = '선택한 영역을 복사했습니다.'
+     } else {
+      $picker = New-Object Windows.Forms.SaveFileDialog
+      try {
+       $picker.Filter = 'PNG 이미지 (*.png)|*.png'
+       $picker.FileName = '웹페이지-'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'.png'
+       if ($picker.ShowDialog($dialog) -eq 'OK') {
+        $crop.Save($picker.FileName,[Drawing.Imaging.ImageFormat]::Png)
+        $dialog.Close()
+       }
+      } finally { $picker.Dispose() }
+     }
+    } finally { $crop.Dispose() }
+   } catch { [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.Message,'영역 캡처') }
+  }
+  $save.Add_Click($complete)
+  $copy.Add_Click($complete)
+  [void]$dialog.ShowDialog($form)
+ } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'영역 캡처') }
+ finally {
+  if ($dialog) { $dialog.Dispose() }
+  if ($bitmap) { $bitmap.Dispose() }
+  $stream.Dispose()
+  $captureButton.Enabled = $true
+ }
+}
+
+function Initialize-JsaComparison {
+ if ('PmbWorkbookComparison' -as [type]) { return }
+ Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem,System.Xml.Linq
+ Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.IO.Compression.dll,System.IO.Compression.FileSystem.dll,System.Xml.dll,System.Xml.Linq.dll -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Xml;
+using System.Xml.Linq;
+
+public static class PmbWorkbookComparison
+{
+    private static readonly XNamespace Sheet = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    private static readonly XNamespace Document = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    private static readonly XNamespace Package = "http://schemas.openxmlformats.org/package/2006/relationships";
+    private const char Separator = '\u001f';
+
+    public sealed class Change
+    {
+        public string SheetName { get; set; }
+        public string Address { get; set; }
+        public string Before { get; set; }
+        public string After { get; set; }
+    }
+
+    public static Change[] Compare(string original, string candidate)
+    {
+        var before = ReadCells(original);
+        var after = ReadCells(candidate);
+        var changes = new List<Change>();
+        foreach (var key in before.Keys.Union(after.Keys, StringComparer.OrdinalIgnoreCase))
+        {
+            string oldValue, newValue;
+            before.TryGetValue(key, out oldValue);
+            after.TryGetValue(key, out newValue);
+            if (oldValue == newValue) continue;
+            var parts = key.Split(Separator);
+            changes.Add(new Change { SheetName = parts[0], Address = parts[1], Before = oldValue, After = newValue });
+        }
+        return changes.ToArray();
+    }
+
+    private static XDocument ReadPart(ZipArchive archive, string path, bool optional = false)
+    {
+        var entry = archive.GetEntry(path);
+        if (entry == null)
+        {
+            if (optional) return null;
+            throw new InvalidDataException("엑셀 파일의 시트 정보를 찾을 수 없습니다.");
+        }
+        var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 40000000 };
+        using (var stream = entry.Open())
+        using (var reader = XmlReader.Create(stream, settings))
+            return XDocument.Load(reader);
+    }
+
+    private static Dictionary<string,string> ReadCells(string path)
+    {
+        var cells = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        using (var archive = ZipFile.OpenRead(path))
+        {
+            var book = ReadPart(archive, "xl/workbook.xml");
+            var relationships = ReadPart(archive, "xl/_rels/workbook.xml.rels").Root
+                .Elements(Package + "Relationship").ToDictionary(e => (string)e.Attribute("Id"));
+            var stringPart = ReadPart(archive, "xl/sharedStrings.xml", true);
+            var strings = stringPart == null ? new string[0] : stringPart.Root.Elements(Sheet + "si").Select(ReadText).ToArray();
+            foreach (var sheet in book.Descendants(Sheet + "sheet"))
+            {
+                var relationship = relationships[(string)sheet.Attribute(Document + "id")];
+                var relationType = (string)relationship.Attribute("Type");
+                if (relationType == null || !relationType.EndsWith("/worksheet", StringComparison.Ordinal)) continue;
+                var target = new Uri(new Uri("https://workbook.local/xl/workbook.xml"), (string)relationship.Attribute("Target"));
+                if (target.Host != "workbook.local") throw new InvalidDataException("외부 시트는 비교할 수 없습니다.");
+                var worksheet = ReadPart(archive, Uri.UnescapeDataString(target.AbsolutePath.TrimStart('/')));
+                foreach (var cell in worksheet.Descendants(Sheet + "c"))
+                {
+                    string address = (string)cell.Attribute("r");
+                    if (string.IsNullOrEmpty(address)) continue;
+                    string type = (string)cell.Attribute("t");
+                    string value = (string)cell.Element(Sheet + "v");
+                    string formula = (string)cell.Element(Sheet + "f");
+                    if (type == "s" && value != null) value = strings[int.Parse(value, System.Globalization.CultureInfo.InvariantCulture)];
+                    if (type == "inlineStr") value = ReadText(cell.Element(Sheet + "is"));
+                    if (!string.IsNullOrEmpty(formula))
+                        value = "=" + formula + (string.IsNullOrEmpty(value) ? "" : "  →  " + value);
+                    if (!string.IsNullOrEmpty(value)) cells[(string)sheet.Attribute("name") + Separator + address] = value;
+                }
+            }
+        }
+        return cells;
+    }
+
+    private static string ReadText(XElement node)
+    {
+        return node == null ? "" : string.Concat(node.Descendants(Sheet + "t")
+            .Where(element => element.Parent.Name != Sheet + "rPh").Select(element => element.Value));
+    }
+}
+'@
+}
+
+function Show-JsaComparison {
+ try { Initialize-JsaComparison }
+ catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'JSA 비교'); return }
+ $dialog = New-Object Windows.Forms.Form
+ $dialog.Text = 'JSA 수정 전후 비교'
+ $dialog.ClientSize = [Drawing.Size]::new(900,483)
+ $dialog.MinimumSize = [Drawing.Size]::new(620,372)
+ $dialog.StartPosition = 'CenterParent'
+ $dialog.Font = $form.Font
+ $pickBefore = New-Button '수정 전 파일 선택' $dialog 12 10 144 28
+ $pickAfter = New-Button '수정 후 파일 선택' $dialog 12 44 144 28
+ $beforeLabel = New-Object Windows.Forms.Label
+ $afterLabel = New-Object Windows.Forms.Label
+ $beforeLabel.SetBounds(165,15,720,21)
+ $afterLabel.SetBounds(165,49,720,21)
+ foreach ($label in @($beforeLabel,$afterLabel)) { $label.Anchor = 'Top,Left,Right'; $dialog.Controls.Add($label) }
+ $status = New-Object Windows.Forms.Label
+ $status.SetBounds(12,80,870,20)
+ $status.Text = '두 엑셀 파일을 선택하면 값과 수식이 달라진 셀이 표시됩니다.'
+ $dialog.Controls.Add($status)
+ $grid = New-Object Windows.Forms.DataGridView
+ $grid.SetBounds(12,104,876,330)
+ $grid.Anchor = 'Top,Bottom,Left,Right'
+ $grid.ReadOnly = $true
+ $grid.AllowUserToAddRows = $false
+ $grid.RowHeadersVisible = $false
+ $grid.AutoSizeColumnsMode = 'Fill'
+ $grid.DefaultCellStyle.WrapMode = 'True'
+ $grid.AutoSizeRowsMode = 'DisplayedCells'
+ $grid.ClipboardCopyMode = 'EnableWithoutHeaderText'
+ foreach ($field in @(@('Sheet','시트',85),@('Cell','셀',48),@('Old','수정 전',320),@('New','수정 후',320))) {
+  $index = $grid.Columns.Add($field[0],$field[1])
+  $grid.Columns[$index].FillWeight = $field[2]
+ }
+ $dialog.Controls.Add($grid)
+ $save = New-Button '수정 후 파일 복사 저장' $dialog 716 442 172 30 '#186751' 'White'
+ $save.Anchor = 'Bottom,Right'
+ $save.Enabled = $false
+ $state = @{Before='';After=''}
+ $pickBefore.Tag = 'Before'
+ $pickAfter.Tag = 'After'
+ $pickWorkbook = {
+  param($sender,$e)
+  $picker = New-Object Windows.Forms.OpenFileDialog
+  $picker.Filter = 'Excel 통합문서 (*.xlsx;*.xlsm)|*.xlsx;*.xlsm'
+  try {
+   if ($picker.ShowDialog($dialog) -ne 'OK') { return }
+   $state[$sender.Tag] = $picker.FileName
+   $beforeLabel.Text = $state.Before
+   $afterLabel.Text = $state.After
+   $grid.Rows.Clear()
+   $save.Enabled = $false
+   if (!$state.Before -or !$state.After) { return }
+   $status.Text = '엑셀 셀을 비교하는 중입니다.'
+   $dialog.Update()
+   $changes = [PmbWorkbookComparison]::Compare($state.Before,$state.After)
+   foreach ($change in $changes) {
+    [void]$grid.Rows.Add([object[]]@($change.SheetName,$change.Address,$change.Before,$change.After))
+   }
+   $status.Text = '변경된 셀 {0}개' -f $changes.Length
+   $save.Enabled = $true
+  } catch { $status.Text = $_.Exception.GetBaseException().Message }
+  finally { $picker.Dispose() }
+ }
+ $pickBefore.Add_Click($pickWorkbook)
+ $pickAfter.Add_Click($pickWorkbook)
+ $save.Add_Click({
+  $picker = New-Object Windows.Forms.SaveFileDialog
+  try {
+   $extension = [IO.Path]::GetExtension($state.After)
+   $picker.Filter = 'Excel 통합문서 (*'+$extension+')|*'+$extension
+   $picker.FileName = [IO.Path]::GetFileNameWithoutExtension($state.After)+'-검토본'+$extension
+   if ($picker.ShowDialog($dialog) -eq 'OK') {
+    [IO.File]::Copy($state.After,$picker.FileName,$true)
+    $status.Text = '검토한 파일을 저장했습니다.'
+   }
+  } catch { $status.Text = $_.Exception.GetBaseException().Message }
+  finally { $picker.Dispose() }
+ })
+ try { [void]$dialog.ShowDialog($form) } finally { $dialog.Dispose() }
+}
+
 function Edit-Macro([int]$i){
  $d=New-Object Windows.Forms.Form;$d.Text='즐겨찾기 등록';$d.StartPosition='CenterParent';$d.ClientSize=New-Object Drawing.Size(420,180);$d.Font=$form.Font
  $l=New-Object Windows.Forms.Label;$l.Text='이름';$l.SetBounds(15,15,370,22);$d.Controls.Add($l)
@@ -935,7 +1484,20 @@ function Edit-Phrase([int]$i){
  $v=New-Object Windows.Forms.TextBox;$v.SetBounds(15,102,410,165);$v.Multiline=$true;$v.ScrollBars='Vertical';$v.AcceptsReturn=$true;$d.Controls.Add($v)
  if($i -ge 0){$n.Text=$phrases[$i].Name;$v.Text=$phrases[$i].Text}
  $ok=New-Button '저장' $d 330 285 95 30 '#186751' 'White';$cancel=New-Button '취소' $d 225 285 95 30;$ok.DialogResult='OK';$cancel.DialogResult='Cancel';$d.AcceptButton=$ok;$d.CancelButton=$cancel
- if($d.ShowDialog($palette)-eq'OK'){if(!$n.Text.Trim() -or !$v.Text){[void][Windows.Forms.MessageBox]::Show('이름과 내용을 입력하세요.')}else{$item=[pscustomobject]@{Name=$n.Text.Trim();Text=$v.Text};if($i -lt 0){$script:phrases+=@($item)}else{$script:phrases[$i]=$item};Save-Json $phraseFile $phrases;Render-Phrases}}
+ if ($d.ShowDialog($palette) -eq 'OK') {
+  if (!$n.Text.Trim() -or !$v.Text) { [void][Windows.Forms.MessageBox]::Show('이름과 내용을 입력하세요.') }
+  else {
+   $item = [pscustomobject]@{Name=$n.Text.Trim();Text=$v.Text;Pinned=$false;LastUsed=0L}
+   if ($i -lt 0) { $script:phrases += @($item) }
+   else {
+    $item.Pinned = [bool]$phrases[$i].Pinned
+    $item.LastUsed = [long]$phrases[$i].LastUsed
+    $script:phrases[$i] = $item
+   }
+   Save-Json $phraseFile $phrases
+   Render-Phrases
+  }
+ }
  $d.Dispose()
 }
 function Render-Favorites{
@@ -943,6 +1505,9 @@ function Render-Favorites{
  for($i=0;$i -lt $macros.Count;$i++){
   $idx=$i;$m=$macros[$idx];$b=New-RibbonItem ([string]$m.Name) 0xE734 $favPanel;$b.Tag=[string]$m.Urls[0];$b.Add_Click({param($sender,$eventArgs);if($sender -and $sender.Tag){Navigate ([string]$sender.Tag)}})
   $menu=New-Object Windows.Forms.ContextMenuStrip;$e=$menu.Items.Add('수정');$e.Tag=$idx;$e.Add_Click({param($sender,$e);Edit-Macro $sender.Tag});$r=$menu.Items.Add('삭제');$r.Tag=$idx;$r.Add_Click({param($sender,$e);$ix=$sender.Tag;$script:macros=@(for($j=0;$j -lt $macros.Count;$j++){if($j-ne$ix){$macros[$j]}});Save-Json $macroFile $macros;Render-Favorites});$b.ContextMenuStrip=$menu
+  $newTabItem = $menu.Items.Add('새 탭에서 열기')
+  $newTabItem.Tag = $b.Tag
+  $newTabItem.Add_Click({ param($sender,$eventArgs) Open-BrowserTab ([string]$sender.Tag) })
  }
  Finish-RibbonList $favPanel
 }
@@ -956,18 +1521,23 @@ function Render-Phrases {
  $phraseList.BeginUpdate()
  try {
   $phraseList.Items.Clear()
-  $script:phraseMatches = @(for ($i = 0; $i -lt $phrases.Count; $i++) {
+  $matching = @(for ($i = 0; $i -lt $phrases.Count; $i++) {
    $phrase = $phrases[$i]
    if ($query -and ([string]$phrase.Name).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and
        ([string]$phrase.Text).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-   [void]$phraseList.Items.Add([string]$phrase.Name)
-   $i
+   [pscustomobject]@{Index=$i;Pinned=[bool]$phrase.Pinned;LastUsed=[long]$phrase.LastUsed}
+  })
+  $sorted = @($matching | Sort-Object @{Expression='Pinned';Descending=$true},@{Expression='LastUsed';Descending=$true},Index)
+  $script:phraseMatches = @(foreach ($item in $sorted) {
+   $prefix = if ($item.Pinned) { '★ ' } elseif ($item.LastUsed) { '최근  ' } else { '' }
+   [void]$phraseList.Items.Add($prefix+[string]$phrases[$item.Index].Name)
+   $item.Index
   })
  } finally {
   $phraseList.EndUpdate()
  }
  if ($phraseList.Items.Count) {
-  $phraseHint.Text = '클릭해 입력 · 우클릭으로 수정 또는 삭제'
+  $phraseHint.Text = '클릭해 입력 · 우클릭으로 위에 고정'
  } elseif ($query) {
   $phraseHint.Text = '검색 결과가 없습니다.'
  } else {
@@ -1004,9 +1574,15 @@ function Toggle-PhrasePalette($target = $null) {
  $search.SelectAll()
 }
 
+function Record-PhraseUse($phrase) {
+ $phrase | Add-Member -MemberType NoteProperty -Name LastUsed -Value ([datetime]::UtcNow.Ticks) -Force
+ try { Save-Json $phraseFile $phrases } catch {}
+}
+
 function Use-PalettePhrase([int]$row) {
  if ($row -lt 0 -or $row -ge $script:phraseMatches.Count) { return }
- $text = [string]$phrases[$script:phraseMatches[$row]].Text
+ $phrase = $phrases[$script:phraseMatches[$row]]
+ $text = [string]$phrase.Text
  $target = $script:phraseTarget
  $script:phraseTarget = $null
  if (!$text) { return }
@@ -1015,6 +1591,7 @@ function Use-PalettePhrase([int]$row) {
   if ($script:activeWeb.CoreWebView2) {
    [void]$script:activeWeb.Focus()
    Insert-Phrase $text
+   Record-PhraseUse $phrase
   }
   return
  }
@@ -1029,6 +1606,7 @@ function Use-PalettePhrase([int]$row) {
   [void][Windows.Forms.MessageBox]::Show($palette, '클립보드를 사용할 수 없습니다. 잠시 뒤 문구를 다시 선택하세요.', '자동 입력 팔레트')
   return
  }
+ Record-PhraseUse $phrase
  $palette.Hide()
  if ($result -eq 'Copied') {
   [void][Windows.Forms.MessageBox]::Show('문구를 복사했습니다. 입력할 칸에서 Ctrl+V를 누르세요.', '자동 입력 팔레트')
@@ -1269,6 +1847,15 @@ public sealed class PaletteHotkey : NativeWindow, IDisposable {
 }
 
 $phraseMenu = New-Object Windows.Forms.ContextMenuStrip
+$pinPhraseItem = $phraseMenu.Items.Add('위에 고정')
+$pinPhraseItem.Add_Click({
+ $row = $phraseList.SelectedIndex
+ if ($row -lt 0) { return }
+ $phrase = $phrases[$script:phraseMatches[$row]]
+ $phrase | Add-Member -MemberType NoteProperty -Name Pinned -Value (!$phrase.Pinned) -Force
+ Save-Json $phraseFile $phrases
+ Render-Phrases
+})
 $editPhraseItem = $phraseMenu.Items.Add('수정')
 $deletePhraseItem = $phraseMenu.Items.Add('삭제')
 $editPhraseItem.Add_Click({
@@ -1286,7 +1873,14 @@ $deletePhraseItem.Add_Click({
  Render-Phrases
 })
 $phraseList.ContextMenuStrip = $phraseMenu
-$phraseMenu.Add_Opening({ param($sender, $eventArgs) $eventArgs.Cancel = $phraseList.SelectedIndex -lt 0 })
+$phraseMenu.Add_Opening({
+ param($sender,$eventArgs)
+ $row = $phraseList.SelectedIndex
+ $eventArgs.Cancel = $row -lt 0
+ if ($row -ge 0) {
+  $pinPhraseItem.Text = if ($phrases[$script:phraseMatches[$row]].Pinned) { '고정 해제' } else { '위에 고정' }
+ }
+})
 $phraseList.Add_MouseDown({
  param($sender, $eventArgs)
  if ($eventArgs.Button -eq 'Right') { $sender.SelectedIndex = $sender.IndexFromPoint($eventArgs.Location) }
@@ -1392,33 +1986,15 @@ function Fill-Profile {
 }
 
 $addMacro.Add_Click({Edit-Macro -1});$addPhrase.Add_Click({Edit-Phrase -1});$search.Add_TextChanged({Render-Phrases})
-$web.add_NavigationCompleted({if($script:activeWeb -eq $web -and $web.Source){$address.Text=$web.Source.AbsoluteUri}})
-$web.add_CoreWebView2InitializationCompleted({
- if (!$web.CoreWebView2) { return }
- $web.CoreWebView2.Settings.AreDefaultContextMenusEnabled = $true
- $web.CoreWebView2.add_WebMessageReceived({
-  param($sender,$message)
-  try { $msg = $message.TryGetWebMessageAsString() } catch { return }
-  if ($msg -match '^pmb-wheel:([xy]):(-?[0-9]{1,4})$') {
-   Move-BrowserViewport $Matches[1] ([int]$Matches[2])
-   return
-  }
-  if ($msg -match '^https?://') { Navigate $msg }
- })
- $web.CoreWebView2.add_NavigationStarting({
-  param($sender,$navigation)
-  if ($script:activeWeb -eq $web) { Set-BrowserPageViewport $navigation.Uri }
- })
- $web.CoreWebView2.NavigateToString($script:homeHtml)
-})
 $back.Add_Click({$core=$script:activeWeb.CoreWebView2;if($core -and $core.CanGoBack){$core.GoBack()}})
 $forward.Add_Click({$core=$script:activeWeb.CoreWebView2;if($core -and $core.CanGoForward){$core.GoForward()}})
 $refresh.Add_Click({$core=$script:activeWeb.CoreWebView2;if($core){$core.Reload()}})
 $homeButton.Add_Click({
  $script:gptPendingUrl = ''
- Set-ActiveWebView $web
+ $view = $script:lastPrivateWeb
+ Set-ActiveWebView $view
  Set-BrowserPageViewport 'about:blank'
- if ($web.CoreWebView2) { $web.CoreWebView2.NavigateToString($script:homeHtml) }
+ if ($view.CoreWebView2) { $view.CoreWebView2.NavigateToString($script:homeHtml) }
 })
 $go.Add_Click({Navigate $address.Text});$address.Add_KeyDown({if($_.KeyCode-eq'Enter'){Navigate $address.Text}})
 $baseUrl='https://raw.githubusercontent.com/jsanghwan-rgb/personal-macro-browser/main'
@@ -1431,7 +2007,7 @@ function Check-Update {
  try {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $m=Invoke-RestMethod "$baseUrl/update.json" -TimeoutSec 10
-  if([version]$m.version -le [version]'2.6.6'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.0'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
    [pscustomobject]@{Name='home.html'; Path=(Join-Path $root 'home.html'); Hash=$m.homeSha}
@@ -1487,25 +2063,18 @@ try {
 } catch {}
 Render-Favorites;Render-Phrases
 [Microsoft.Web.WebView2.Core.CoreWebView2Environment]::SetLoaderDllFolderPath($deps)
-$creation=[Microsoft.Web.WebView2.WinForms.CoreWebView2CreationProperties]::new()
-$creation.UserDataFolder=$webProfilePath
-$creation.Language='ko-KR'
-$creation.IsInPrivateModeEnabled=$true
-$web.CreationProperties=$creation
 $form.WindowState='Maximized'
 [void]$form.Handle
-[void]$web.Handle
-$init=$web.EnsureCoreWebView2Async($null)
-while(-not $init.IsCompleted){[Windows.Forms.Application]::DoEvents();Start-Sleep -Milliseconds 15}
-[void]$init.GetAwaiter().GetResult()
-$wheelScriptRegistration = $web.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync($browserWheelScript)
-while (!$wheelScriptRegistration.IsCompleted) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 15 }
-[void]$wheelScriptRegistration.GetAwaiter().GetResult()
+Initialize-PrivateBrowserTab $web
+Set-ActiveWebView $web
+$web.CoreWebView2.NavigateToString($script:homeHtml)
 $form.Add_Shown({Start-PaletteHotkey;Check-Update})
 $form.Add_FormClosed({
  if ($null -ne $script:paletteHotkey) { $script:paletteHotkey.Dispose() }
  $palette.Dispose()
- if ($script:gptWeb) { try { $script:gptWeb.Dispose() } catch {} }
- try{$web.Dispose();if(Test-Path $webProfilePath){Remove-Item $webProfilePath -Recurse -Force -ErrorAction SilentlyContinue}}catch{}
+ foreach ($page in @($tabs.TabPages)) {
+  if ($page.Tag) { try { $page.Tag.Dispose() } catch {} }
+ }
+ try { if (Test-Path $webProfilePath) { Remove-Item $webProfilePath -Recurse -Force -ErrorAction SilentlyContinue } } catch {}
 })
 [void]$form.ShowDialog()
