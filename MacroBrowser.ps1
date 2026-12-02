@@ -170,25 +170,24 @@ $form.MinimumSize=New-Object Drawing.Size(780,460)
 $form.StartPosition='CenterScreen'
 $form.Font=New-Object Drawing.Font('Malgun Gothic',9)
 $form.BackColor='#F3F6FA'
-$top=New-Object Windows.Forms.Panel;$top.Dock='Top';$top.Height=54;$top.BackColor='#182F43';$form.Controls.Add($top)
-$title=New-Object Windows.Forms.Label;$title.Text='매크로 브라우저';$title.ForeColor='White';$title.Font=New-Object Drawing.Font('Malgun Gothic',12,[Drawing.FontStyle]::Bold);$title.SetBounds(14,13,128,28);$top.Controls.Add($title)
-$back=New-Button ([string][char]0xE72B) $top 150 9 36 34 '#29465C' 'White'
-$forward=New-Button ([string][char]0xE72A) $top 190 9 36 34 '#29465C' 'White'
-$refresh=New-Button ([string][char]0xE72C) $top 230 9 36 34 '#29465C' 'White'
-$homeButton=New-Button ([string][char]0xE80F) $top 270 9 36 34 '#29465C' 'White'
-$iconFont=New-Object Drawing.Font('Segoe MDL2 Assets',12)
+$top=New-Object Windows.Forms.Panel;$top.Dock='Top';$top.Height=39;$top.BackColor='#F3F6FA';$form.Controls.Add($top)
+$back=New-Button ([string][char]0xE72B) $top 8 6 25 27
+$forward=New-Button ([string][char]0xE72A) $top 35 6 25 27
+$refresh=New-Button ([string][char]0xE72C) $top 62 6 25 27
+$homeButton=New-Button ([string][char]0xE80F) $top 89 6 25 27
+$iconFont=New-Object Drawing.Font('Segoe MDL2 Assets',10)
 foreach($button in @($back,$forward,$refresh,$homeButton)){$button.Font=$iconFont;$button.TextAlign='MiddleCenter'}
 $tooltips=New-Object Windows.Forms.ToolTip
 $tooltips.AutoPopDelay=5000;$tooltips.InitialDelay=500;$tooltips.ReshowDelay=100
 $back.AccessibleName='뒤로';$forward.AccessibleName='앞으로';$refresh.AccessibleName='새로고침';$homeButton.AccessibleName='홈'
 $tooltips.SetToolTip($back,'뒤로');$tooltips.SetToolTip($forward,'앞으로');$tooltips.SetToolTip($refresh,'새로고침');$tooltips.SetToolTip($homeButton,'홈')
-$address=New-Object Windows.Forms.TextBox;$address.SetBounds(315,11,955,31);$address.Anchor='Top,Left,Right';$address.Font=New-Object Drawing.Font('Malgun Gothic',10);$address.AccessibleName='웹 주소';$top.Controls.Add($address)
-$go=New-Button ([string][char]0xE8FB) $top 1278 9 42 34 '#57C59A' '#123D35';$go.Anchor='Top,Right';$go.Font=$iconFont;$go.AccessibleName='주소 이동';$tooltips.SetToolTip($go,'주소로 이동')
-$lockButton=New-Button ([string][char]0xE72E) $top 1328 9 42 34 '#29465C' 'White';$lockButton.Anchor='Top,Right';$lockButton.Font=$iconFont;$lockButton.AccessibleName='잠금';$tooltips.SetToolTip($lockButton,'잠금 화면')
-$update=New-Button ([string][char]0xE777) $top 1378 9 42 34 '#29465C' 'White';$update.Anchor='Top,Right';$update.Font=$iconFont;$update.AccessibleName='최신 버전 확인';$tooltips.SetToolTip($update,'최신 버전 확인')
+$address=New-Object Windows.Forms.TextBox;$address.Font=New-Object Drawing.Font('Malgun Gothic',10);$address.AccessibleName='웹 주소';$top.Controls.Add($address)
+$go=New-Button ([string][char]0xE8FB) $top 0 6 26 27 '#D9E7FA' '#234C77';$go.Font=$iconFont;$go.AccessibleName='주소 이동';$tooltips.SetToolTip($go,'주소로 이동')
+$lockButton=New-Button ([string][char]0xE72E) $top 0 6 26 27;$lockButton.Font=$iconFont;$lockButton.AccessibleName='잠금';$tooltips.SetToolTip($lockButton,'잠금 화면')
+$update=New-Button ([string][char]0xE777) $top 0 6 26 27;$update.Font=$iconFont;$update.AccessibleName='최신 버전 확인';$tooltips.SetToolTip($update,'최신 버전 확인')
 $compactFont = $form.Font
 $compactIconFont = New-Object Drawing.Font('Segoe MDL2 Assets', 10)
-$ribbonTextFlags = [Windows.Forms.TextFormatFlags]'NoPrefix,SingleLine,VerticalCenter,PreserveGraphicsClipping'
+$ribbonTextFlags = [Windows.Forms.TextFormatFlags]'NoPrefix,SingleLine,VerticalCenter,PreserveGraphicsClipping,NoPadding'
 
 function New-RibbonIcon($label, [int]$glyph, $parent, [int]$x, [int]$y, $bg='#EAF0F5', $fg='#29465C') {
  $button = New-Button ([string][char]$glyph) $parent $x $y 28 24 $bg $fg
@@ -199,25 +198,27 @@ function New-RibbonIcon($label, [int]$glyph, $parent, [int]$x, [int]$y, $bg='#EA
 }
 
 function Update-RibbonScroll($state, [int]$step = 0) {
+ $overflow = $state.Items.Width -gt $state.Row.ClientSize.Width
+ $arrowWidth = if ($overflow) { 60 } else { 0 }
+ $state.View.Width = [Math]::Max(0,$state.Row.ClientSize.Width-$arrowWidth)
  $limit = [Math]::Max(0, $state.Items.Width - $state.View.ClientSize.Width)
  $offset = [Math]::Max(0, [Math]::Min($limit, -$state.Items.Left + $step))
  $state.Items.Left = -$offset
- $state.Previous.Visible = $limit -gt 0
- $state.Next.Visible = $limit -gt 0
+ $state.Previous.Visible = $overflow
+ $state.Next.Visible = $overflow
  $state.Previous.Enabled = $offset -gt 0
  $state.Next.Enabled = $offset -lt $limit
 }
 
 function New-RibbonList($parent, [int]$x, [int]$y, $label) {
  $row = New-Object Windows.Forms.Panel
- $row.SetBounds($x, $y, ($parent.ClientSize.Width - $x - 10), 29)
+ $row.SetBounds($x, $y, ($parent.ClientSize.Width - $x - 4), 29)
  $parent.Controls.Add($row)
  $row.Anchor = 'Top,Left,Right'
 
  $view = New-Object Windows.Forms.Panel
- $view.SetBounds(0, 0, ($row.Width - 60), 28)
+ $view.SetBounds(0, 0, $row.Width, 28)
  $row.Controls.Add($view)
- $view.Anchor = 'Top,Left,Right'
 
  $items = New-Object Windows.Forms.FlowLayoutPanel
  $items.SetBounds(0, 0, 1, 28)
@@ -229,14 +230,14 @@ function New-RibbonList($parent, [int]$x, [int]$y, $label) {
  $next = New-RibbonIcon "$label 오른쪽으로" 0xE76C $row ($row.Width - 28) 1
  $previous.Anchor = 'Top,Right'
  $next.Anchor = 'Top,Right'
- $state = [pscustomobject]@{ Items=$items; View=$view; Previous=$previous; Next=$next }
+ $state = [pscustomobject]@{ Row=$row; Items=$items; View=$view; Previous=$previous; Next=$next }
  $previous.Tag = $state
  $next.Tag = $state
- $view.Tag = $state
+ $row.Tag = $state
  $items.Tag = $state
  $previous.Add_Click({ param($sender,$eventArgs) Update-RibbonScroll $sender.Tag (-180) })
  $next.Add_Click({ param($sender,$eventArgs) Update-RibbonScroll $sender.Tag 180 })
- $view.Add_SizeChanged({ param($sender,$eventArgs) Update-RibbonScroll $sender.Tag })
+ $row.Add_SizeChanged({ param($sender,$eventArgs) Update-RibbonScroll $sender.Tag })
  Update-RibbonScroll $state
  return $items
 }
@@ -273,6 +274,26 @@ function Finish-RibbonList($items, [switch]$KeepPosition) {
  if (!$KeepPosition) { $items.Left = 0 }
  $items.Width = [Math]::Max(1, $width)
  Update-RibbonScroll $items.Tag
+}
+
+function New-ReportRibbonGroup([string]$name,[int]$x,[int]$width,[bool]$fixedRight) {
+ $group = New-Object Windows.Forms.Panel
+ $group.SetBounds($x,0,$width,$ribbon.ClientSize.Height)
+ $group.AccessibleName = $name
+ $ribbon.Controls.Add($group)
+ $group.Anchor = if ($fixedRight) { 'Top,Right' } else { 'Top,Left,Right' }
+ if ($fixedRight) {
+  $divider = New-Object Windows.Forms.Panel
+  $divider.SetBounds(0,8,1,42)
+  $divider.BackColor = '#D3DFEE'
+  $group.Controls.Add($divider)
+ }
+ $caption = New-Object Windows.Forms.Label
+ $caption.Text = $name
+ $caption.ForeColor = '#375778'
+ $caption.SetBounds(8,4,98,19)
+ $group.Controls.Add($caption)
+ return $group
 }
 
 function Get-WorkFormDirectory($workForm) {
@@ -547,47 +568,52 @@ function Open-WorkForm($workForm, [switch]$NewCopy, [switch]$OpenFolder) {
 }
 
 $ribbon = New-Object Windows.Forms.Panel
+$ribbon.Width = $form.ClientSize.Width
 $ribbon.Dock = 'Top'
-$ribbon.Height = 62
-$ribbon.BackColor = '#F7F9FC'
+$ribbon.Height = 54
+$ribbon.BackColor = '#E9F0FA'
 $form.Controls.Add($ribbon)
 
-$heading = New-Object Windows.Forms.Label
-$heading.Text = '즐겨찾기'
-$heading.SetBounds(12, 7, 66, 18)
-$ribbon.Controls.Add($heading)
-$addMacro = New-RibbonIcon '즐겨찾기 추가' 0xE710 $ribbon 82 4 '#E4F2EC' '#16735D'
-$favPanel = New-RibbonList $ribbon 118 3 '즐겨찾기'
+$ribbonWidth = $ribbon.ClientSize.Width
+$favoritesGroup = New-ReportRibbonGroup '즐겨찾기' 4 ($ribbonWidth-552) $false
+$reportGroup = New-ReportRibbonGroup '일보' ($ribbonWidth-548) 123 $true
+$safetyGroup = New-ReportRibbonGroup '안전 문서' ($ribbonWidth-425) 184 $true
+$inputGroup = New-ReportRibbonGroup '자동 입력' ($ribbonWidth-241) 162 $true
+$settingsGroup = New-ReportRibbonGroup '관리' ($ribbonWidth-79) 75 $true
 
-$toolHeading = New-Object Windows.Forms.Label
-$toolHeading.Text = '도구'
-$toolHeading.SetBounds(12, 36, 66, 18)
-$ribbon.Controls.Add($toolHeading)
-$profileButton = New-RibbonIcon '내 정보 설정' 0xE77B $ribbon 82 33
-$fillButton = New-RibbonIcon '자동완성' 0xE8D1 $ribbon 114 33 '#DCEFE7' '#17634F'
-$exportButton = New-RibbonIcon '암호화 백업 내보내기' 0xE74E $ribbon 146 33
-$importButton = New-RibbonIcon '암호화 백업 가져오기' 0xE8E5 $ribbon 178 33
-$pathButton = New-RibbonIcon '저장 경로 확인 또는 변경' 0xE8B7 $ribbon 210 33
-$paletteButton = New-RibbonIcon '자동 입력 팔레트' 0xE70F $ribbon 242 33 '#DCEFE7' '#17634F'
+$addMacro = New-RibbonIcon '즐겨찾기 추가' 0xE710 $favoritesGroup 4 25 '#D9E7FA' '#234C77'
+$favPanel = New-RibbonList $favoritesGroup 36 23 '즐겨찾기'
+$paletteButton = New-RibbonItem '팔레트' 0xE70F $inputGroup
+$paletteButton.SetBounds(7,24,70,26)
+$paletteButton.BackColor = '#D9E7FA'
+$fillButton = New-RibbonItem '자동완성' 0xE8D1 $inputGroup
+$fillButton.SetBounds(81,24,78,26)
 $paletteButton.Add_Click({Toggle-PhrasePalette})
-$profileButton.Add_Click({Edit-Profile})
 $fillButton.Add_Click({Fill-Profile})
-$exportButton.Add_Click({Export-Backup})
-$importButton.Add_Click({Import-Backup})
-$pathButton.Add_Click({Show-StorageSettings})
+
+$settingsButton = New-RibbonItem '설정' 0xE713 $settingsGroup
+$settingsButton.SetBounds(7,24,63,26)
+$settingsMenu = New-Object Windows.Forms.ContextMenuStrip
+$settingsMenu.Items.Add('내 정보 설정').Add_Click({Edit-Profile})
+$settingsMenu.Items.Add('암호화 백업 내보내기').Add_Click({Export-Backup})
+$settingsMenu.Items.Add('암호화 백업 가져오기').Add_Click({Import-Backup})
+$settingsMenu.Items.Add('저장 경로 확인 또는 변경').Add_Click({Show-StorageSettings})
+$settingsButton.Add_Click({$settingsMenu.Show($settingsButton,0,$settingsButton.Height)})
 
 $workForms = @(
  [pscustomobject]@{ Label='단가'; Title='단가작업일보'; Key='unit-price'; Glyph=0xE9F9 },
  [pscustomobject]@{ Label='공사'; Title='공사일보'; Key='construction'; Glyph=0xE8A5 },
  [pscustomobject]@{ Label='JSA'; Title='JSA'; Key='jsa'; Glyph=0xE9D9 }
 )
-$workButtonX = 286
+$workButtonX = 7
 $gptHelper = Join-Path $folder 'JsaPhoto.ps1'
 if ([IO.File]::Exists($gptHelper)) { . $gptHelper }
 foreach ($workForm in $workForms) {
- $button = New-RibbonItem $workForm.Label $workForm.Glyph $ribbon
- $button.SetBounds($workButtonX, 32, 64, 26)
- $button.BackColor = '#E9F4EE'
+ $isJsa = $workForm.Key -eq 'jsa'
+ $group = if ($isJsa) { $safetyGroup } else { $reportGroup }
+ $button = New-RibbonItem $workForm.Label $workForm.Glyph $group
+ $button.SetBounds($(if($isJsa){7}else{$workButtonX}),24,54,26)
+ if ($isJsa) { $button.BackColor = '#D9E7FA' }
  $button.Tag = $workForm
  $button.AccessibleDescription = $workForm.Title+' 열기'
  $workTip = $workForm.Title+' 열기 · 우클릭으로 새 사본 만들기'
@@ -603,17 +629,18 @@ foreach ($workForm in $workForms) {
  $folderItem.Tag = $workForm
  $folderItem.Add_Click({ param($sender,$eventArgs) Open-WorkForm $sender.Tag -OpenFolder })
  $button.ContextMenuStrip = $menu
- if ($workForm.Key -eq 'jsa') {
+ if ($isJsa) {
   $compareItem = $menu.Items.Add('JSA 수정 전후 비교')
   $compareItem.Add_Click({ Show-JsaComparison })
-  $compareButton = New-RibbonItem 'JSA 비교' 0xE8AB $ribbon
-  $compareButton.SetBounds(($workButtonX+140),32,88,26)
+  $compareButton = New-RibbonItem '비교' 0xE8AB $safetyGroup
+  $compareButton.SetBounds(65,24,54,26)
+  $compareButton.AccessibleDescription = 'JSA 수정 전후 비교'
+  $tooltips.SetToolTip($compareButton, 'JSA 수정 전후 비교')
   $compareButton.Add_Click({ Show-JsaComparison })
  }
- if ($workForm.Key -eq 'jsa' -and (Get-Command Open-JsaChat -ErrorAction SilentlyContinue)) {
-  $gptButton = New-RibbonItem 'GPT' 0xE8BD $ribbon
-  $gptButton.SetBounds(($workButtonX+68),32,68,26)
-  $gptButton.BackColor = '#DCEFE7'
+ if ($isJsa -and (Get-Command Open-JsaChat -ErrorAction SilentlyContinue)) {
+  $gptButton = New-RibbonItem 'GPT' 0xE8BD $safetyGroup
+  $gptButton.SetBounds(123,24,54,26)
   $gptButton.AccessibleDescription = '연결한 ChatGPT 대화 열기'
   $gptButton.Add_Click({ Open-JsaChat })
   $tooltips.SetToolTip($gptButton, 'JSA를 작성하는 ChatGPT 대화 열기')
@@ -624,7 +651,7 @@ foreach ($workForm in $workForms) {
   $linkItem.Add_Click({ Open-JsaChat -ChooseConversation })
   $gptButton.ContextMenuStrip = $gptMenu
  }
- $workButtonX += 68
+ $workButtonX += 58
 }
 
 $palette = New-Object Windows.Forms.Form
@@ -698,50 +725,76 @@ $phraseHint.SetBounds(12, 281, 324, 20)
 $phraseHint.Anchor = 'Bottom,Left,Right'
 $palette.Controls.Add($phraseHint)
 
-$foldBar = New-Object Windows.Forms.Panel
-$foldBar.Dock = 'Top'
-$foldBar.Height = 24
-$foldBar.BackColor = '#edf2f6'
-$form.Controls.Add($foldBar)
-$foldButton = New-Button '⌃  리본 숨기기' $foldBar 0 1 116 22 '#edf2f6' '#29465C'
-$foldButton.Left = [int](($foldBar.ClientSize.Width - $foldButton.Width) / 2)
-$foldButton.Anchor = 'Top'
+$foldButton = New-Button '⌃' $top 0 6 26 27
 $foldButton.AccessibleName = '리본 숨기기'
+$tooltips.SetToolTip($foldButton,'리본 숨기기')
 $foldButton.Add_Click({
  $ribbon.Visible = -not $ribbon.Visible
  if ($ribbon.Visible) {
-  $foldButton.Text = '⌃  리본 숨기기'
+  $foldButton.Text = '⌃'
   $foldButton.AccessibleName = '리본 숨기기'
  } else {
   $palette.Hide()
-  $foldButton.Text = '⌄  리본 펼치기'
+  $foldButton.Text = '⌄'
   $foldButton.AccessibleName = '리본 펼치기'
  }
+ $tooltips.SetToolTip($foldButton,$foldButton.AccessibleName)
 })
 
-$tabBar = New-Object Windows.Forms.Panel
-$tabBar.Dock = 'Top'
-$tabBar.Height = 33
-$tabBar.BackColor = '#edf2f6'
-$form.Controls.Add($tabBar)
-$newTabButton = New-Button '+' $tabBar 6 3 32 27
+$newTabButton = New-Button '+' $top 117 6 26 27 '#E3EBF6' '#234C77'
 $newTabButton.AccessibleName = '새 탭'
 $tooltips.SetToolTip($newTabButton,'새 탭 열기')
 $tabCloseFont = [Drawing.Font]::new('Segoe UI',12,[Drawing.FontStyle]::Bold)
 $tabListHost = New-Object Windows.Forms.Panel
-$tabListHost.SetBounds(42,2,($form.ClientSize.Width-270),29)
-$tabBar.Controls.Add($tabListHost)
-$tabListHost.Anchor = 'Top,Left,Right'
+$tabListHost.SetBounds(148,5,370,29)
+$top.Controls.Add($tabListHost)
 $tabListHost.AccessibleName = '업무 탭'
 $tabs = New-RibbonList $tabListHost 0 0 '업무 탭'
-$captureButton = New-Button '영역 캡처' $tabBar ($form.ClientSize.Width-224) 3 82 27
-$zoomDownButton = New-Button '−' $tabBar ($form.ClientSize.Width-138) 3 30 27
-$zoomResetButton = New-Button '100%' $tabBar ($form.ClientSize.Width-104) 3 60 27
-$zoomUpButton = New-Button '+' $tabBar ($form.ClientSize.Width-40) 3 32 27
-foreach ($button in @($captureButton,$zoomDownButton,$zoomResetButton,$zoomUpButton)) { $button.Anchor = 'Top,Right' }
+$captureButton = New-Button '영역 캡처' $top 0 6 76 27
+$zoomDownButton = New-Button '−' $top 0 6 26 27
+$zoomResetButton = New-Button '100%' $top 0 6 46 27
+$zoomUpButton = New-Button '+' $top 0 6 26 27
+$displayButton = New-Button '…' $top 0 6 29 27
+$displayButton.AccessibleName = '화면 도구'
+$tooltips.SetToolTip($displayButton,'화면 도구 · 확대, 축소, 영역 캡처')
 $tooltips.SetToolTip($zoomResetButton,'현재 사이트 배율 초기화')
 $tooltips.SetToolTip($zoomDownButton,'현재 사이트 축소')
 $tooltips.SetToolTip($zoomUpButton,'현재 사이트 확대')
+
+$displayMenu = New-Object Windows.Forms.ContextMenuStrip
+$displayMenu.Items.Add('확대').Add_Click({ Set-CurrentBrowserZoom 1 })
+$displayMenu.Items.Add('축소').Add_Click({ Set-CurrentBrowserZoom -1 })
+$resetDisplayItem = $displayMenu.Items.Add('배율 초기화')
+$resetDisplayItem.Add_Click({ Set-CurrentBrowserZoom 0 })
+[void]$displayMenu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
+$displayMenu.Items.Add('영역 캡처').Add_Click({ Show-BrowserCapture })
+$displayButton.Add_Click({
+ $resetDisplayItem.Text = '배율 초기화 · 현재 ' + $zoomResetButton.Text
+ $displayMenu.Show($displayButton,0,$displayButton.Height)
+})
+
+function Resize-NavigationRow {
+ $wide = $top.ClientSize.Width -ge 1050
+ $inlineTools = @($zoomUpButton,$zoomResetButton,$zoomDownButton,$captureButton)
+ foreach ($button in $inlineTools) { $button.Visible = $wide }
+ $displayButton.Visible = !$wide
+ $right = $top.ClientSize.Width - 8
+ $actions = @($foldButton,$update,$lockButton)
+ if ($wide) { $actions += $inlineTools } else { $actions += $displayButton }
+ $actions += $go
+ foreach ($button in $actions) {
+  $right -= $button.Width
+  $button.Left = $right
+  $right -= 3
+ }
+ $usable = $right - $tabListHost.Left - 6
+ $tabLimit = [Math]::Min(520,[Math]::Max(8,[Math]::Min($usable-156,[int]($usable*0.58))))
+ $tabListHost.Width = [Math]::Min($tabLimit,[Math]::Max(8,$tabs.Width+4))
+ $addressLeft = $tabListHost.Right + 6
+ $address.SetBounds($addressLeft,([int](($top.Height-$address.PreferredHeight)/2)),[Math]::Max(1,$right-$addressLeft),$address.PreferredHeight)
+}
+$top.Add_SizeChanged({ Resize-NavigationRow })
+Resize-NavigationRow
 
 $browserViewport = New-Object Windows.Forms.Panel
 $browserViewport.Dock = 'Fill'
@@ -757,10 +810,8 @@ $web.Dock = 'Fill'
 $browserCanvas.Controls.Add($web)
 # Docking is applied from the back to the front of the control collection.
 $form.Controls.SetChildIndex($browserViewport, 0)
-$form.Controls.SetChildIndex($tabBar, 1)
-$form.Controls.SetChildIndex($foldBar, 2)
-$form.Controls.SetChildIndex($top, 3)
-$form.Controls.SetChildIndex($ribbon, 4)
+$form.Controls.SetChildIndex($top, 1)
+$form.Controls.SetChildIndex($ribbon, 2)
 $webProfilePath=Join-Path $env:TEMP ('MacroBrowser-'+[Guid]::NewGuid().ToString('N'))
 $script:activeWeb = $web
 $script:lastPrivateWeb = $web
@@ -945,6 +996,7 @@ function Register-BrowserTab($view) {
  $view.Tag = @{Page=$page;TitleButton=$tabTitle;CloseButton=$tabClose;Position=[Drawing.Point]::Empty;ZoomHost='';Loading=$false}
  $tabs.Controls.Add($page)
  Finish-RibbonList $tabs -KeepPosition
+ Resize-NavigationRow
  $view.add_NavigationCompleted({
   param($sender,$eventArgs)
   $current = Find-BrowserView $sender
@@ -988,7 +1040,7 @@ function Set-ActiveWebView($view) {
  }
  if ($view -ne $script:gptWeb) { $script:lastPrivateWeb = $view }
  foreach ($header in $tabs.Controls) {
-  $background = if ($header.Tag -eq $view) { '#D3EBE4' } else { '#E5EAF0' }
+  $background = if ($header.Tag -eq $view) { '#D9E7FA' } else { '#E8EDF4' }
   $tabState = $header.Tag.Tag
   $tabState.TitleButton.BackColor = $background
   $tabState.CloseButton.BackColor = $background
@@ -1082,6 +1134,7 @@ function Open-BrowserTab([string]$url = '') {
     $tabs.Controls.Remove($view.Tag.Page)
     $view.Tag.Page.Dispose()
     Finish-RibbonList $tabs -KeepPosition
+    Resize-NavigationRow
    }
    $view.Dispose()
   }
@@ -1112,6 +1165,7 @@ function Close-BrowserTab($view) {
  if ($view -eq $script:gptWeb) { $script:gptWeb = $null }
  $view.Dispose()
  Finish-RibbonList $tabs -KeepPosition
+ Resize-NavigationRow
 }
 
 $newTabButton.Add_Click({ Open-BrowserTab })
@@ -2081,7 +2135,7 @@ function Check-Update {
  try {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $m=Invoke-RestMethod "$baseUrl/update.json" -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.1'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.2'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
    [pscustomobject]@{Name='home.html'; Path=(Join-Path $root 'home.html'); Hash=$m.homeSha}
