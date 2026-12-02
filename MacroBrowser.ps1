@@ -2609,14 +2609,26 @@ function Show-PermitJsaPanel {
  $panel.Height = $browserViewport.Height
  $panel.BackColor = '#F3F6FA'
  $panel.AccessibleName = '허가서와 JSA 나란히 보기'
- [void](New-WorkStatus $panel 12 '허가서 · JSA 대조')
- $close = New-Button '닫기' $panel 339 8 52 27
+ $headerLabel = New-WorkStatus $panel 12 '허가서 · JSA 대조'
+ $headerLabel.Width = $panel.ClientSize.Width-72
+ $close = New-Button '×' $panel ($panel.ClientSize.Width-48) 7 36 28 '#D9E7FA' '#24486D'
+ $close.Anchor = 'Top,Right'
+ $close.Font = $tabCloseFont
+ $close.AccessibleName = '허가서 · JSA 대조 패널 닫기'
+ $tooltips.SetToolTip($close,$close.AccessibleName)
+ $close.BringToFront()
  $read = New-Button '웹 허가서 읽기' $panel 12 44 111 28 '#D9E7FA'
  $pick = New-Button 'JSA 파일 선택' $panel 131 44 108 28
  $crew = New-Button '참여자 조' $panel 247 44 78 28
- [void](New-WorkStatus $panel 82 '허가번호')
- [void](New-WorkStatus $panel 114 '작업명')
- [void](New-WorkStatus $panel 167 '작업일')
+ $fieldLabels = @(
+  (New-WorkStatus $panel 82 '허가번호'),
+  (New-WorkStatus $panel 114 '작업명'),
+  (New-WorkStatus $panel 167 '작업일')
+ )
+ foreach ($label in $fieldLabels) {
+  $label.Anchor = 'Top,Left'
+  $label.Width = 66
+ }
  $number = New-WorkEntry $panel '허가서 허가번호' 80 80 311
  $job = New-WorkEntry $panel '허가서 작업명' 80 111 311 46
  $date = New-WorkEntry $panel '허가서 작업일' 80 165 311
@@ -3839,7 +3851,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.6'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.7'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
