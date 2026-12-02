@@ -267,10 +267,10 @@ function New-RibbonItem([string]$name, [int]$glyph, $parent) {
  return $button
 }
 
-function Finish-RibbonList($items) {
+function Finish-RibbonList($items, [switch]$KeepPosition) {
  $width = 0
  foreach ($button in $items.Controls) { $width += $button.Width + $button.Margin.Horizontal }
- $items.Left = 0
+ if (!$KeepPosition) { $items.Left = 0 }
  $items.Width = [Math]::Max(1, $width)
  Update-RibbonScroll $items.Tag
 }
@@ -666,15 +666,34 @@ $palette.Controls.Add($search)
 $addPhrase = New-Button '+ 추가' $palette 266 10 70 28 '#DCEFE7' '#17634F'
 $addPhrase.Anchor = 'Top,Right'
 
-$phraseList = New-Object Windows.Forms.ListBox
+$phraseList = New-Object Windows.Forms.DataGridView
 $phraseList.SetBounds(12, 48, 324, 224)
 $phraseList.Anchor = 'Top,Bottom,Left,Right'
-$phraseList.IntegralHeight = $false
-$phraseList.HorizontalScrollbar = $true
+$phraseList.ReadOnly = $true
+$phraseList.AllowUserToAddRows = $false
+$phraseList.AllowUserToDeleteRows = $false
+$phraseList.AllowUserToResizeRows = $false
+$phraseList.AllowUserToResizeColumns = $false
+$phraseList.RowHeadersVisible = $false
+$phraseList.MultiSelect = $false
+$phraseList.StandardTab = $true
+$phraseList.ScrollBars = 'Vertical'
+$phraseList.BackgroundColor = 'White'
+$phraseList.RowTemplate.Height = 28
 $phraseList.AccessibleName = '저장한 자동 입력 문구'
+$phraseNameColumn = New-Object Windows.Forms.DataGridViewTextBoxColumn
+$phraseNameColumn.HeaderText = '문구'
+$phraseNameColumn.AutoSizeMode = 'Fill'
+$phraseNameColumn.SortMode = 'NotSortable'
+[void]$phraseList.Columns.Add($phraseNameColumn)
+$phrasePinColumn = New-Object Windows.Forms.DataGridViewButtonColumn
+$phrasePinColumn.HeaderText = '고정'
+$phrasePinColumn.Width = 58
+$phrasePinColumn.SortMode = 'NotSortable'
+[void]$phraseList.Columns.Add($phrasePinColumn)
 $palette.Controls.Add($phraseList)
 $phraseHint = New-Object Windows.Forms.Label
-$phraseHint.Text = '클릭해 입력 · 우클릭으로 수정 또는 삭제'
+$phraseHint.Text = '문구 클릭: 입력   ☆ 클릭: 고정 또는 해제'
 $phraseHint.SetBounds(12, 281, 324, 20)
 $phraseHint.Anchor = 'Bottom,Left,Right'
 $palette.Controls.Add($phraseHint)
@@ -708,17 +727,13 @@ $form.Controls.Add($tabBar)
 $newTabButton = New-Button '+' $tabBar 6 3 32 27
 $newTabButton.AccessibleName = '새 탭'
 $tooltips.SetToolTip($newTabButton,'새 탭 열기')
-$closeTabButton = New-Button '×' $tabBar 42 3 30 27
-$closeTabButton.AccessibleName = '현재 탭 닫기'
-$tooltips.SetToolTip($closeTabButton,'현재 탭 닫기')
-$tabs = New-Object Windows.Forms.TabControl
-$tabs.Appearance = 'Buttons'
-$tabs.SizeMode = 'Fixed'
-$tabs.ItemSize = [Drawing.Size]::new(138,26)
-$tabs.SetBounds(76,2,($form.ClientSize.Width-306),31)
-$tabs.AccessibleName = '업무 탭'
-$tabBar.Controls.Add($tabs)
-$tabs.Anchor = 'Top,Left,Right'
+$tabCloseFont = [Drawing.Font]::new('Segoe UI',12,[Drawing.FontStyle]::Bold)
+$tabListHost = New-Object Windows.Forms.Panel
+$tabListHost.SetBounds(42,2,($form.ClientSize.Width-270),29)
+$tabBar.Controls.Add($tabListHost)
+$tabListHost.Anchor = 'Top,Left,Right'
+$tabListHost.AccessibleName = '업무 탭'
+$tabs = New-RibbonList $tabListHost 0 0 '업무 탭'
 $captureButton = New-Button '영역 캡처' $tabBar ($form.ClientSize.Width-224) 3 82 27
 $zoomDownButton = New-Button '−' $tabBar ($form.ClientSize.Width-138) 3 30 27
 $zoomResetButton = New-Button '100%' $tabBar ($form.ClientSize.Width-104) 3 60 27
@@ -749,7 +764,6 @@ $form.Controls.SetChildIndex($ribbon, 4)
 $webProfilePath=Join-Path $env:TEMP ('MacroBrowser-'+[Guid]::NewGuid().ToString('N'))
 $script:activeWeb = $web
 $script:lastPrivateWeb = $web
-$script:switchingTab = $false
 $script:gptWeb = $null
 $script:gptInitializing = $false
 $script:gptPendingUrl = ''
@@ -859,7 +873,7 @@ $browserViewport.Add_SizeChanged({ Resize-BrowserCanvas })
 Resize-BrowserCanvas
 
 function Find-BrowserView($sender) {
- foreach ($page in $tabs.TabPages) {
+ foreach ($page in $tabs.Controls) {
   $view = $page.Tag
   if ($view -eq $sender -or ($view.CoreWebView2 -and $view.CoreWebView2 -eq $sender)) { return $view }
  }
@@ -899,8 +913,11 @@ function Sync-BrowserTab($view) {
  $title = [string]$view.CoreWebView2.DocumentTitle
  if (!$title) { $title = Get-ZoomHost ([string]$view.Source) }
  if (!$title) { $title = '새 탭' }
- $view.Tag.Page.Text = $title.Replace('&','&&')
- $view.Tag.Page.ToolTipText = $title
+ $view.Tag.TitleButton.Text = $title
+ $view.Tag.TitleButton.AccessibleName = $title
+ $view.Tag.CloseButton.AccessibleName = "$title 탭 닫기"
+ $tooltips.SetToolTip($view.Tag.TitleButton,$title)
+ $tooltips.SetToolTip($view.Tag.CloseButton,"$title 탭 닫기")
  if ($view -eq $script:activeWeb) {
   if ($view.Source) { $address.Text = $view.Source.AbsoluteUri }
   $zoomResetButton.Text = ('{0:P0}' -f $view.ZoomFactor).Replace(' ','')
@@ -908,10 +925,26 @@ function Sync-BrowserTab($view) {
 }
 
 function Register-BrowserTab($view) {
- $page = New-Object Windows.Forms.TabPage('새 탭')
+ $page = New-Object Windows.Forms.Panel
+ $page.Size = [Drawing.Size]::new(148,26)
+ $page.Margin = [Windows.Forms.Padding]::new(0,1,4,1)
  $page.Tag = $view
- $view.Tag = @{Page=$page;Position=[Drawing.Point]::Empty;ZoomHost='';Loading=$false}
- [void]$tabs.TabPages.Add($page)
+ $tabTitle = New-Button '새 탭' $page 0 0 119 26
+ $tabTitle.AutoEllipsis = $true
+ $tabTitle.UseMnemonic = $false
+ $tabTitle.TextAlign = 'MiddleLeft'
+ $tabTitle.Padding = [Windows.Forms.Padding]::new(5,0,0,0)
+ $tabTitle.Tag = $view
+ $tabTitle.Add_Click({ param($sender,$eventArgs) Set-ActiveWebView $sender.Tag })
+ $tabClose = New-Button '×' $page 119 0 29 26
+ $tabClose.Font = $tabCloseFont
+ $tabClose.AccessibleName = '새 탭 닫기'
+ $tabClose.Tag = $view
+ $tooltips.SetToolTip($tabClose,'새 탭 닫기')
+ $tabClose.Add_Click({ param($sender,$eventArgs) Close-BrowserTab $sender.Tag })
+ $view.Tag = @{Page=$page;TitleButton=$tabTitle;CloseButton=$tabClose;Position=[Drawing.Point]::Empty;ZoomHost='';Loading=$false}
+ $tabs.Controls.Add($page)
+ Finish-RibbonList $tabs -KeepPosition
  $view.add_NavigationCompleted({
   param($sender,$eventArgs)
   $current = Find-BrowserView $sender
@@ -954,11 +987,19 @@ function Set-ActiveWebView($view) {
   $view.Show()
  }
  if ($view -ne $script:gptWeb) { $script:lastPrivateWeb = $view }
- if ($tabs.SelectedTab -ne $view.Tag.Page) {
-  $script:switchingTab = $true
-  try { $tabs.SelectedTab = $view.Tag.Page } finally { $script:switchingTab = $false }
+ foreach ($header in $tabs.Controls) {
+  $background = if ($header.Tag -eq $view) { '#D3EBE4' } else { '#E5EAF0' }
+  $tabState = $header.Tag.Tag
+  $tabState.TitleButton.BackColor = $background
+  $tabState.CloseButton.BackColor = $background
  }
- $closeTabButton.Enabled = $view -ne $web
+ $header = $view.Tag.Page
+ $left = $tabs.Left + $header.Left
+ $right = $left + $header.Width
+ if ($left -lt 0) { Update-RibbonScroll $tabs.Tag $left }
+ elseif ($right -gt $tabs.Tag.View.ClientSize.Width) {
+  Update-RibbonScroll $tabs.Tag ($right - $tabs.Tag.View.ClientSize.Width)
+ }
  if ($view.Source) { $address.Text = $view.Source.AbsoluteUri } else { $address.Clear() }
  Set-BrowserPageViewport ([string]$view.Source)
  if ($changed) {
@@ -982,6 +1023,7 @@ function Set-CurrentBrowserZoom([int]$direction) {
 function Navigate-PrivatePage([string]$url) {
  $script:gptPendingUrl = ''
  $view = $script:lastPrivateWeb
+ if (!$view) { Open-BrowserTab $url; return }
  Set-ActiveWebView $view
  Set-BrowserPageViewport $url
  $view.CoreWebView2.Navigate($url)
@@ -1036,32 +1078,43 @@ function Open-BrowserTab([string]$url = '') {
   if ($url) { Navigate $url } else { $view.CoreWebView2.NavigateToString($script:homeHtml) }
  } catch {
   if ($view -ne $script:activeWeb) {
-   if ($view.Tag) { $tabs.TabPages.Remove($view.Tag.Page); $view.Tag.Page.Dispose() }
+   if ($view.Tag) {
+    $tabs.Controls.Remove($view.Tag.Page)
+    $view.Tag.Page.Dispose()
+    Finish-RibbonList $tabs -KeepPosition
+   }
    $view.Dispose()
   }
   [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'새 탭')
  } finally { $newTabButton.Enabled = $true }
 }
 
-function Close-BrowserTab {
- $view = $script:activeWeb
- if (!$view.Tag -or $view -eq $web) { return }
- if ($view -eq $script:lastPrivateWeb) { $script:lastPrivateWeb = $web }
- $target = $script:lastPrivateWeb
- Set-ActiveWebView $target
- $page = $view.Tag.Page
- $tabs.TabPages.Remove($page)
- $page.Dispose()
+function Close-BrowserTab($view) {
+ if (!$view -or !$view.Tag -or !$tabs.Controls.Contains($view.Tag.Page)) { return }
+ if ($tabs.Controls.Count -eq 1) {
+  Open-BrowserTab
+  if ($tabs.Controls.Count -eq 1) { return }
+ }
+ $header = $view.Tag.Page
+ if ($view -eq $script:activeWeb) {
+  $index = $tabs.Controls.GetChildIndex($header)
+  $neighbor = if ($index -lt ($tabs.Controls.Count - 1)) { $index + 1 } else { $index - 1 }
+  Set-ActiveWebView $tabs.Controls[$neighbor].Tag
+ }
+ $tabs.Controls.Remove($header)
+ $header.Dispose()
+ if ($view -eq $script:lastPrivateWeb) {
+  $script:lastPrivateWeb = $null
+  foreach ($remaining in $tabs.Controls) {
+   if ($remaining.Tag -ne $script:gptWeb) { $script:lastPrivateWeb = $remaining.Tag; break }
+  }
+ }
  if ($view -eq $script:gptWeb) { $script:gptWeb = $null }
  $view.Dispose()
+ Finish-RibbonList $tabs -KeepPosition
 }
 
-$tabs.ShowToolTips = $true
-$tabs.Add_SelectedIndexChanged({
- if (!$script:switchingTab -and $tabs.SelectedTab -and $tabs.SelectedTab.Tag) { Set-ActiveWebView $tabs.SelectedTab.Tag }
-})
 $newTabButton.Add_Click({ Open-BrowserTab })
-$closeTabButton.Add_Click({ Close-BrowserTab })
 $zoomDownButton.Add_Click({ Set-CurrentBrowserZoom -1 })
 $zoomResetButton.Add_Click({ Set-CurrentBrowserZoom 0 })
 $zoomUpButton.Add_Click({ Set-CurrentBrowserZoom 1 })
@@ -1516,11 +1569,11 @@ function Insert-Phrase($text){
  $js="(()=>{const t=$json,e=document.activeElement;if(e&&(e.isContentEditable||/^(INPUT|TEXTAREA)$/.test(e.tagName))){if(e.isContentEditable){document.execCommand('insertText',false,t)}else{const a=e.selectionStart??e.value.length,b=e.selectionEnd??e.value.length;e.setRangeText(t,a,b,'end')}e.dispatchEvent(new Event('input',{bubbles:true}));return}navigator.clipboard.writeText(t).catch(()=>{})})()"
  [void]$script:activeWeb.CoreWebView2.ExecuteScriptAsync($js)
 }
-function Render-Phrases {
+function Render-Phrases([int]$selectedPhrase = -1) {
  $query = $search.Text.Trim()
- $phraseList.BeginUpdate()
+ $phraseList.SuspendLayout()
  try {
-  $phraseList.Items.Clear()
+  $phraseList.Rows.Clear()
   $matching = @(for ($i = 0; $i -lt $phrases.Count; $i++) {
    $phrase = $phrases[$i]
    if ($query -and ([string]$phrase.Name).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and
@@ -1528,16 +1581,24 @@ function Render-Phrases {
    [pscustomobject]@{Index=$i;Pinned=[bool]$phrase.Pinned;LastUsed=[long]$phrase.LastUsed}
   })
   $sorted = @($matching | Sort-Object @{Expression='Pinned';Descending=$true},@{Expression='LastUsed';Descending=$true},Index)
-  $script:phraseMatches = @(foreach ($item in $sorted) {
-   $prefix = if ($item.Pinned) { '★ ' } elseif ($item.LastUsed) { '최근  ' } else { '' }
-   [void]$phraseList.Items.Add($prefix+[string]$phrases[$item.Index].Name)
-   $item.Index
-  })
+  $selectedCell = $null
+  foreach ($item in $sorted) {
+   $name = [string]$phrases[$item.Index].Name
+   $label = if ($item.LastUsed -and !$item.Pinned) { "최근  $name" } else { $name }
+   $star = if ($item.Pinned) { '★' } else { '☆' }
+   $rowIndex = $phraseList.Rows.Add([object[]]@($label,$star))
+   $row = $phraseList.Rows[$rowIndex]
+   $row.Tag = $item.Index
+   $row.Cells[0].ToolTipText = $name
+   $row.Cells[1].ToolTipText = if ($item.Pinned) { '고정 해제' } else { '위에 고정' }
+   if ($item.Index -eq $selectedPhrase) { $selectedCell = $row.Cells[1] }
+  }
+  if ($null -ne $selectedCell) { $phraseList.CurrentCell = $selectedCell }
  } finally {
-  $phraseList.EndUpdate()
+  $phraseList.ResumeLayout()
  }
- if ($phraseList.Items.Count) {
-  $phraseHint.Text = '클릭해 입력 · 우클릭으로 위에 고정'
+ if ($phraseList.Rows.Count) {
+  $phraseHint.Text = '문구 클릭: 입력   ☆ 클릭: 고정 또는 해제'
  } elseif ($query) {
   $phraseHint.Text = '검색 결과가 없습니다.'
  } else {
@@ -1579,9 +1640,8 @@ function Record-PhraseUse($phrase) {
  try { Save-Json $phraseFile $phrases } catch {}
 }
 
-function Use-PalettePhrase([int]$row) {
- if ($row -lt 0 -or $row -ge $script:phraseMatches.Count) { return }
- $phrase = $phrases[$script:phraseMatches[$row]]
+function Use-PalettePhrase([int]$index) {
+ $phrase = $phrases[$index]
  $text = [string]$phrase.Text
  $target = $script:phraseTarget
  $script:phraseTarget = $null
@@ -1847,25 +1907,14 @@ public sealed class PaletteHotkey : NativeWindow, IDisposable {
 }
 
 $phraseMenu = New-Object Windows.Forms.ContextMenuStrip
-$pinPhraseItem = $phraseMenu.Items.Add('위에 고정')
-$pinPhraseItem.Add_Click({
- $row = $phraseList.SelectedIndex
- if ($row -lt 0) { return }
- $phrase = $phrases[$script:phraseMatches[$row]]
- $phrase | Add-Member -MemberType NoteProperty -Name Pinned -Value (!$phrase.Pinned) -Force
- Save-Json $phraseFile $phrases
- Render-Phrases
-})
 $editPhraseItem = $phraseMenu.Items.Add('수정')
 $deletePhraseItem = $phraseMenu.Items.Add('삭제')
 $editPhraseItem.Add_Click({
- $row = $phraseList.SelectedIndex
- if ($row -ge 0) { Edit-Phrase $script:phraseMatches[$row] }
+ if ($phraseList.CurrentRow) { Edit-Phrase $phraseList.CurrentRow.Tag }
 })
 $deletePhraseItem.Add_Click({
- $row = $phraseList.SelectedIndex
- if ($row -lt 0) { return }
- $index = $script:phraseMatches[$row]
+ if (!$phraseList.CurrentRow) { return }
+ $index = $phraseList.CurrentRow.Tag
  $script:phrases = @(for ($i = 0; $i -lt $phrases.Count; $i++) {
   if ($i -ne $index) { $phrases[$i] }
  })
@@ -1875,25 +1924,49 @@ $deletePhraseItem.Add_Click({
 $phraseList.ContextMenuStrip = $phraseMenu
 $phraseMenu.Add_Opening({
  param($sender,$eventArgs)
- $row = $phraseList.SelectedIndex
- $eventArgs.Cancel = $row -lt 0
- if ($row -ge 0) {
-  $pinPhraseItem.Text = if ($phrases[$script:phraseMatches[$row]].Pinned) { '고정 해제' } else { '위에 고정' }
+ $eventArgs.Cancel = $null -eq $phraseList.CurrentRow
+})
+function Invoke-PaletteCell([int]$row,[int]$column) {
+ if ($row -lt 0 -or $column -lt 0 -or $row -ge $phraseList.Rows.Count) { return }
+ $index = $phraseList.Rows[$row].Tag
+ if ($column -eq 0) { Use-PalettePhrase $index; return }
+ $phrase = $phrases[$index]
+ $wasPinned = [bool]$phrase.Pinned
+ $phrase | Add-Member -MemberType NoteProperty -Name Pinned -Value (!$wasPinned) -Force
+ try {
+  Save-Json $phraseFile $phrases
+ } catch {
+  $phrase.Pinned = $wasPinned
+  $phraseHint.Text = '고정 설정을 저장하지 못했습니다.'
+  return
+ }
+ Render-Phrases $index
+}
+$phraseList.Add_CellMouseDown({
+ param($sender, $eventArgs)
+ if ($eventArgs.Button -eq 'Right' -and $eventArgs.RowIndex -ge 0) {
+  $sender.CurrentCell = $sender.Rows[$eventArgs.RowIndex].Cells[0]
  }
 })
 $phraseList.Add_MouseDown({
  param($sender, $eventArgs)
- if ($eventArgs.Button -eq 'Right') { $sender.SelectedIndex = $sender.IndexFromPoint($eventArgs.Location) }
+ if ($eventArgs.Button -eq 'Right' -and $sender.HitTest($eventArgs.X,$eventArgs.Y).RowIndex -lt 0) {
+  $sender.CurrentCell = $null
+ }
 })
-$phraseList.Add_MouseClick({
+$phraseList.Add_CellMouseClick({
  param($sender, $eventArgs)
- if ($eventArgs.Button -eq 'Left') { Use-PalettePhrase ($sender.IndexFromPoint($eventArgs.Location)) }
+ if ($eventArgs.Button -eq 'Left') { Invoke-PaletteCell $eventArgs.RowIndex $eventArgs.ColumnIndex }
+})
+$phraseList.Add_PreviewKeyDown({
+ param($sender, $eventArgs)
+ if ($eventArgs.KeyCode -eq 'Enter') { $eventArgs.IsInputKey = $true }
 })
 $phraseList.Add_KeyDown({
  param($sender, $eventArgs)
- if ($eventArgs.KeyCode -eq 'Enter') {
-  Use-PalettePhrase $sender.SelectedIndex
+ if (($eventArgs.KeyCode -eq 'Enter' -or $eventArgs.KeyCode -eq 'Space') -and $sender.CurrentCell) {
   $eventArgs.SuppressKeyPress = $true
+  Invoke-PaletteCell $sender.CurrentCell.RowIndex $sender.CurrentCell.ColumnIndex
  }
 })
 
@@ -1992,6 +2065,7 @@ $refresh.Add_Click({$core=$script:activeWeb.CoreWebView2;if($core){$core.Reload(
 $homeButton.Add_Click({
  $script:gptPendingUrl = ''
  $view = $script:lastPrivateWeb
+ if (!$view) { Open-BrowserTab; return }
  Set-ActiveWebView $view
  Set-BrowserPageViewport 'about:blank'
  if ($view.CoreWebView2) { $view.CoreWebView2.NavigateToString($script:homeHtml) }
@@ -2007,7 +2081,7 @@ function Check-Update {
  try {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $m=Invoke-RestMethod "$baseUrl/update.json" -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.0'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.1'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
    [pscustomobject]@{Name='home.html'; Path=(Join-Path $root 'home.html'); Hash=$m.homeSha}
@@ -2072,7 +2146,7 @@ $form.Add_Shown({Start-PaletteHotkey;Check-Update})
 $form.Add_FormClosed({
  if ($null -ne $script:paletteHotkey) { $script:paletteHotkey.Dispose() }
  $palette.Dispose()
- foreach ($page in @($tabs.TabPages)) {
+ foreach ($page in @($tabs.Controls)) {
   if ($page.Tag) { try { $page.Tag.Dispose() } catch {} }
  }
  try { if (Test-Path $webProfilePath) { Remove-Item $webProfilePath -Recurse -Force -ErrorAction SilentlyContinue } } catch {}
