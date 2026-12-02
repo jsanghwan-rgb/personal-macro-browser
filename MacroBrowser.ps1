@@ -703,6 +703,7 @@ $lookupMenu = New-Object Windows.Forms.ContextMenuStrip
 $lookupMenu.Items.Add('JSA 빈칸 검사').Add_Click({Show-JsaBlankCheck})
 $lookupMenu.Items.Add('날짜별 문서 검색').Add_Click({Show-WorkDocumentSearch})
 $lookupMenu.Items.Add('부서 담당자 조회').Add_Click({Show-DepartmentLookup})
+$lookupMenu.Items.Add('담당자 연락처').Add_Click({Show-DepartmentLookup -PhoneBook})
 [void]$lookupMenu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
 $lookupMenu.Items.Add('다음 근무일 양식 준비').Add_Click({Show-WorkBundle})
 $lookupMenu.Items.Add('허가서 · JSA 나란히 보기 및 대조').Add_Click({Show-PermitJsaPanel})
@@ -3184,22 +3185,79 @@ function Get-DepartmentSearchKey([string]$text) {
  return ($text.Normalize([Text.NormalizationForm]::FormKC).ToUpperInvariant() -replace '[\s·._-]','')
 }
 
-function Show-DepartmentLookup {
+function Get-DepartmentContactKey($contact) {
+ $department = Get-DepartmentSearchKey $contact.Department
+ if ($department) { return 'department:'+$department }
+ return 'person:'+(Get-DepartmentSearchKey $contact.Name)
+}
+
+function Merge-DepartmentRoster($existing,$rows) {
+ $entries = [ordered]@{}
+ $savedPhones = @{}
+ foreach ($contact in $existing) {
+  $entries[(Get-DepartmentContactKey $contact)] = $contact
+  if ($contact.Phone) {
+   $name = Get-DepartmentSearchKey $contact.Name
+   if (!$savedPhones.ContainsKey($name)) { $savedPhones[$name] = $contact.Phone }
+   elseif ($savedPhones[$name] -ne $contact.Phone) { $savedPhones[$name] = '' }
+  }
+ }
+ $newPhones = @{}
+ $count = 0
+ foreach ($row in $rows) {
+  $department = ([string]$row.부서).Trim()
+  $person = ([string]$row.담당자).Trim()
+  $phone = ([string]$row.전화번호).Trim()
+  if (!$department -and !$person -and !$phone) { continue }
+  if (!$person -or (!$department -and !$phone)) {
+   throw '담당자와 부서 또는 전화번호를 함께 입력해 주세요.'
+  }
+  $name = Get-DepartmentSearchKey $person
+  if ($phone) {
+   if ($newPhones.ContainsKey($name) -and $newPhones[$name] -ne $phone) {
+    throw "한 담당자에게 서로 다른 전화번호가 입력되어 있습니다. ($person)"
+   }
+   $newPhones[$name] = $phone
+  }
+  $entry = [pscustomobject]@{
+   Department=$department; Name=$person; Role=([string]$row.직책).Trim()
+   Aliases=([string]$row.별칭).Trim(); Phone=$phone
+  }
+  $key = Get-DepartmentContactKey $entry
+  if (!$entry.Phone -and $savedPhones.ContainsKey($name)) { $entry.Phone = $savedPhones[$name] }
+  $entries[$key] = $entry
+  $count++
+ }
+ if (!$count) { throw '가져올 담당자가 없습니다.' }
+ foreach ($entry in $entries.Values) {
+  $name = Get-DepartmentSearchKey $entry.Name
+  if (!$newPhones.ContainsKey($name)) { $entry; continue }
+  [pscustomobject]@{
+   Department=$entry.Department; Name=$entry.Name; Role=$entry.Role
+   Aliases=$entry.Aliases; Phone=$newPhones[$name]
+  }
+ }
+}
+
+function Show-DepartmentLookup([switch]$PhoneBook) {
  $contactFile = Join-Path $root 'department-contacts.vault'
- $dialog = New-WorkLookupDialog '부서 담당자 조회' 575 375
+ $title = if ($PhoneBook) { '담당자 연락처' } else { '부서 담당자 조회' }
+ $dialog = New-WorkLookupDialog $title 685 375
  $query = New-Object Windows.Forms.TextBox
- $query.SetBounds(12,12,326,24)
+ $query.SetBounds(12,12,424,24)
  $query.Anchor = 'Top,Left,Right'
- $query.AccessibleName = '부서, 현장 또는 담당자 이름 검색'
+ $query.AccessibleName = '부서, 담당자 이름 또는 전화번호 검색'
  $dialog.Controls.Add($query)
- $import = New-Button '명단 가져오기' $dialog 350 10 122 28 '#D9E7FA'
+ $import = New-Button '명단 가져오기' $dialog 448 10 122 28 '#D9E7FA'
  $import.Anchor = 'Top,Right'
- $status = New-WorkStatus $dialog 47 '부서, 현장, 담당자 이름을 입력하면 선택할 후보가 표시됩니다.'
- $grid = New-WorkLookupGrid $dialog 74 286 @('부서 / 현장','담당자','직책')
+ $status = New-WorkStatus $dialog 47 '부서, 담당자 이름 또는 전화번호로 검색하세요.'
+ $grid = New-WorkLookupGrid $dialog 74 286 @('부서 / 현장','담당자','직책','전화번호')
  $grid.Columns[0].FillWeight = 148
  $grid.Columns[1].FillWeight = 81
- $grid.Columns[2].FillWeight = 71
- $state = @{ Contacts=@(); SelectedDepartment='' }
+ $grid.Columns[2].FillWeight = 60
+ $grid.Columns[3].FillWeight = 108
+ $grid.Columns[0].Visible = !$PhoneBook
+ $state = @{ Contacts=@(); SelectionKey='' }
  $render = {
   param([switch]$Suggest)
   $grid.Rows.Clear()
@@ -3207,41 +3265,55 @@ function Show-DepartmentLookup {
   $terms = @($query.Text.Trim() -split '\s+' | ForEach-Object { Get-DepartmentSearchKey $_ } | Where-Object { $_ })
   $results = @(foreach ($contact in $state.Contacts) {
    $department = Get-DepartmentSearchKey $contact.Department
-   if ($state.SelectedDepartment -and $state.SelectedDepartment -ne $department) { continue }
+   $name = Get-DepartmentSearchKey $contact.Name
+   if ($PhoneBook -and !$contact.Phone) { continue }
+   $key = if ($PhoneBook) { $name } else { Get-DepartmentContactKey $contact }
+   if ($state.SelectionKey -and $state.SelectionKey -ne $key) { continue }
    $aliases = @($contact.Aliases -split '\|' | ForEach-Object { Get-DepartmentSearchKey $_ })
-   $exact = $lookupKey -and ($lookupKey -eq $department -or $lookupKey -in $aliases)
-   $searchable = (@($department) + $aliases + @((Get-DepartmentSearchKey $contact.Name))) -join ' '
-   $prefix = $lookupKey -and $department.StartsWith($lookupKey,[StringComparison]::Ordinal)
+   $phone = Get-DepartmentSearchKey $contact.Phone
+   $exact = $lookupKey -and ($lookupKey -eq $department -or $lookupKey -eq $name -or $lookupKey -eq $phone -or $lookupKey -in $aliases)
+   $searchable = (@($department,$name,$phone,(Get-DepartmentSearchKey $contact.Role)) + $aliases) -join ' '
+   $prefix = $lookupKey -and ($department.StartsWith($lookupKey,[StringComparison]::Ordinal) -or $name.StartsWith($lookupKey,[StringComparison]::Ordinal))
    $matched = $true
    foreach ($term in $terms) {
     if (!$searchable.Contains($term)) { $matched = $false; break }
    }
-   if ($exact -or $matched) { [pscustomobject]@{Exact=[bool]$exact;Prefix=[bool]$prefix;Contact=$contact} }
+   if ($exact -or $matched) { [pscustomobject]@{Exact=[bool]$exact;Prefix=[bool]$prefix;Key=$key;Contact=$contact} }
   })
-  $ranked = @($results | Sort-Object @{Expression='Exact';Descending=$true},@{Expression='Prefix';Descending=$true},@{Expression={$_.Contact.Department}})
+  $ranked = @($results | Sort-Object @{Expression='Exact';Descending=$true},@{Expression='Prefix';Descending=$true},@{Expression={if($PhoneBook){$_.Contact.Name}else{$_.Contact.Department}}})
+  if ($PhoneBook) {
+   $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+   $ranked = @(foreach ($entry in $ranked) {
+    if ($seen.Add($entry.Key+'|'+(Get-DepartmentSearchKey $entry.Contact.Phone))) { $entry }
+   })
+  }
   foreach ($result in $ranked) {
    $contact = $result.Contact
-   [void]$grid.Rows.Add([object[]]@($contact.Department,$contact.Name,$contact.Role))
+   [void]$grid.Rows.Add([object[]]@($contact.Department,$contact.Name,$contact.Role,$contact.Phone))
   }
   if ($Suggest) {
    $choices = @(foreach ($result in ($ranked | Select-Object -First 8)) {
     $contact = $result.Contact
-    [pscustomobject]@{Label=$contact.Department+' · '+$contact.Name;Value=$contact.Department}
+    $value = if ($PhoneBook -or !$contact.Department) { $contact.Name } else { $contact.Department }
+    $label = if ($PhoneBook -or !$contact.Department) { $contact.Name+' · '+$contact.Role }
+              else { $contact.Department+' · '+$contact.Name }
+    [pscustomobject]@{Label=$label;Value=$value;Key=$result.Key}
    })
    Show-WorkSuggestions $departmentSuggestions $choices
   }
   $status.Text = if (!$state.Contacts.Count) { '명단 가져오기를 눌러 담당자 CSV를 등록하세요.' }
-                 elseif (!$results.Count) { '등록된 명단에서 일치하는 항목이 없습니다.' }
-                 else { '검색 결과 '+$results.Count+'개 · 등록된 명단 기준' }
+                 elseif (!$ranked.Count -and $PhoneBook -and !$query.Text.Trim()) { '전화번호가 들어 있는 담당자 CSV를 가져오세요.' }
+                 elseif (!$ranked.Count) { '등록된 명단에서 일치하는 항목이 없습니다.' }
+                 else { '검색 결과 '+$ranked.Count+'개 · 등록된 명단 기준' }
  }
  $departmentSuggestions = New-WorkSuggestions $dialog $query '부서 추천' {
   param($choice)
-  $state.SelectedDepartment = Get-DepartmentSearchKey $choice.Value
+  $state.SelectionKey = $choice.Key
   & $render
  }
  $query.Add_TextChanged({
   if ($departmentSuggestions.Choosing) { return }
-  $state.SelectedDepartment = ''
+  $state.SelectionKey = ''
   & $render -Suggest
  })
  $import.Add_Click({
@@ -3252,28 +3324,14 @@ function Show-DepartmentLookup {
    if ((Get-Item -LiteralPath $picker.FileName).Length -gt 2097152) { throw '명단 파일은 2MB 이하로 저장해 주세요.' }
    $rows = @(Import-Csv -LiteralPath $picker.FileName -Encoding UTF8 -ErrorAction Stop)
    if (!$rows.Count -or !$rows[0].PSObject.Properties['부서'] -or !$rows[0].PSObject.Properties['담당자']) {
-    throw '첫 줄에 부서, 담당자 열이 있는 CSV 파일을 선택하세요. 직책과 별칭은 선택 항목입니다.'
+    throw '첫 줄에 부서, 담당자 열이 있는 CSV 파일을 선택하세요. 전화번호, 직책, 별칭은 선택 항목입니다.'
    }
-   $merged = [ordered]@{}
-   foreach ($contact in $state.Contacts) { $merged[(Get-DepartmentSearchKey $contact.Department)] = $contact }
-   $count = 0
-   foreach ($row in $rows) {
-    $department = ([string]$row.부서).Trim()
-    $person = ([string]$row.담당자).Trim()
-    if (!$department -and !$person) { continue }
-    $key = Get-DepartmentSearchKey $department
-    if (!$key -or !$person) { throw '부서와 담당자를 함께 입력해 주세요. 명단은 저장되지 않았습니다.' }
-    $merged[$key] = [pscustomobject]@{
-     Department=$department; Name=$person; Role=([string]$row.직책).Trim(); Aliases=([string]$row.별칭).Trim()
-    }
-    $count++
-   }
-   if (!$count) { throw '가져올 담당자가 없습니다.' }
-   $updated = @($merged.Values)
+   $updated = @(Merge-DepartmentRoster $state.Contacts $rows)
    Save-Json $contactFile $updated
    $state.Contacts = $updated
+   $state.SelectionKey = ''
    & $render
-   $status.Text = '명단을 저장했습니다. 등록된 부서 '+$state.Contacts.Count+'개'
+   $status.Text = '담당자 명단을 저장했습니다.'
   } catch { $status.Text = $_.Exception.Message }
   finally { $picker.Dispose() }
  })
@@ -3851,7 +3909,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.7'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.8'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
