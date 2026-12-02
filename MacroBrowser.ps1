@@ -14,7 +14,9 @@ $phraseFile=Join-Path $root 'phrases.vault'
 $zoomFile=Join-Path $root 'site-zoom.vault'
 $profileFile=Join-Path $root 'profile.vault'
 $settingsFile=Join-Path $root 'settings.json'
-$backupFolder=Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PersonalMacroBrowserBackups'
+$backupBase=[Environment]::GetFolderPath('MyDocuments')
+if (!$backupBase) { $backupBase = $root }
+$backupFolder=Join-Path $backupBase 'PersonalMacroBrowserBackups'
 if([IO.File]::Exists($settingsFile)){try{$savedSettings=Get-Content $settingsFile -Raw|ConvertFrom-Json;if($savedSettings.BackupFolder){$backupFolder=[string]$savedSettings.BackupFolder}}catch{}}
 $deps=Join-Path $folder 'WebView2'
 Add-Type -AssemblyName System.Security
@@ -122,11 +124,21 @@ function Read-FavoriteRows($rows) {
  }
 }
 function Load-Json($path,$legacyPath) {
- if([IO.File]::Exists($path)){
-  $protected=[IO.File]::ReadAllBytes($path)
+ $fallback = $path+'.bak'
+ if([IO.File]::Exists($path) -or [IO.File]::Exists($fallback)){
   $entropy=[Text.Encoding]::UTF8.GetBytes('PersonalMacroBrowser-v2')
-  $plain=[Security.Cryptography.ProtectedData]::Unprotect($protected,$entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
-  try{$decoded=ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($plain));return ,@(Expand-Records $decoded)}finally{[Array]::Clear($plain,0,$plain.Length)}
+  foreach ($candidate in @($path,$fallback)) {
+   if (![IO.File]::Exists($candidate)) { continue }
+   $plain = $null
+   try {
+    $protected=[IO.File]::ReadAllBytes($candidate)
+    $plain=[Security.Cryptography.ProtectedData]::Unprotect($protected,$entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
+    $decoded=ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($plain))
+    return ,@(Expand-Records $decoded)
+   } catch { $readError = $_ }
+   finally { if ($null -ne $plain) { [Array]::Clear($plain,0,$plain.Length) } }
+  }
+  throw $readError
  }
  if([IO.File]::Exists($legacyPath)){
   $decoded=ConvertFrom-Json ([IO.File]::ReadAllText($legacyPath));$old=@(Expand-Records $decoded)
@@ -298,6 +310,10 @@ function New-ReportRibbonGroup([string]$name,[int]$x,[int]$width,[bool]$fixedRig
  return $group
 }
 
+function Register-RibbonTool([string]$id,[string]$section,[string]$label,$button,[scriptblock]$action) {
+ $script:ribbonTools.Add([pscustomobject]@{ Id=$id; Section=$section; Label=$label; Button=$button; Action=$action })
+}
+
 function Get-WorkFormDirectory($workForm) {
  $documents = [Environment]::GetFolderPath('MyDocuments')
  if (!$documents) { $documents = $root }
@@ -370,14 +386,16 @@ function Get-NextKoreanWorkday([datetime]$date, [hashtable]$holidayYears) {
  return $candidate
 }
 
-function Open-DatedWorkForm([string]$path, [string]$key, [datetime]$reportDate, [datetime]$planDate) {
- $pathToken = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($path))
+function Open-DatedWorkForms($jobs,[datetime]$reportDate,[datetime]$planDate,[bool]$openAfter=$true) {
+ $jobJson = ConvertTo-Json -InputObject @($jobs) -Depth 3 -Compress
+ $jobToken = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($jobJson))
  $dateToken = $reportDate.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
  $planToken = $planDate.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
  $worker = @'
 $ErrorActionPreference = 'Stop'
-$path = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('WORKFORM_PATH_TOKEN'))
-$key = 'WORKFORM_KEY_TOKEN'
+$inputJobs = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('WORKFORM_JOBS_TOKEN')))
+$jobs = @($inputJobs)
+$openAfter = 'WORKFORM_OPEN_TOKEN' -eq '1'
 $date = [datetime]::ParseExact('WORKFORM_DATE_TOKEN', 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
 $planDate = [datetime]::ParseExact('WORKFORM_PLAN_TOKEN', 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
 $locale = [Globalization.CultureInfo]::GetCultureInfo('ko-KR')
@@ -435,7 +453,7 @@ function Update-ReportDates($sheet) {
      !$shortDate.IsMatch([string]$nextSection.Value2)) { throw '일보 양식의 날짜 칸을 찾을 수 없습니다.' }
  $updatedHeader = $datePrefix.Replace($headerText, $date.ToString('yyyy년 MM월 dd일 dddd', $locale), 1)
  $weatherField = [regex]'(날씨\s*:[ \t]*)[^\r\n]*'
- $weather = Get-ReportWeather $date
+ $weather = $forecastWeather
  if ($weather) { $weather += '(예보)' }
  elseif ($updatedHeader -cne $headerText -or !$weatherField.IsMatch($updatedHeader)) { $weather = '확인 필요' }
  if ($weather) {
@@ -476,94 +494,161 @@ function Update-JsaDates($book) {
 }
 
 $excel = $null
-$opened = $null
 $created = $false
+$failures = [Collections.Generic.List[string]]::new()
 try {
+ $forecastWeather = if ($jobs | Where-Object Key -ne 'jsa') { Get-ReportWeather $date }
  try { $excel = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application') } catch {}
  if ($excel -and !$excel.Visible) {
   [void][Runtime.InteropServices.Marshal]::ReleaseComObject($excel)
   $excel = $null
  }
- if (!$excel) {
-  $excel = New-Object -ComObject Excel.Application
-  $created = $true
+ if (!$excel) { $excel = New-Object -ComObject Excel.Application; $created = $true }
+ if ($openAfter) { $excel.Visible = $true }
+ foreach ($job in $jobs) {
+  $opened = $null
+  $openedHere = $false
+  $stage = ''
+  $changes.Clear()
+  $linkedDates.Clear()
+  try {
+   $path = [string]$job.Path
+   if ($job.Source) {
+    $stage = Join-Path ([IO.Path]::GetDirectoryName($path)) ('.pmb-'+[guid]::NewGuid().ToString('N')+'.xlsx')
+    [IO.File]::Copy([string]$job.Source,$stage,$false)
+    [IO.File]::SetAttributes($stage,[IO.FileAttributes]::Normal)
+   } else {
+    foreach ($book in $excel.Workbooks) { if ($book.FullName -ieq $path) { $opened = $book; break } }
+   }
+   if (!$opened) {
+    $opened = $excel.Workbooks.Open($(if($stage){$stage}else{$path}),0,$false)
+    $openedHere = $true
+   }
+   if ($opened.ReadOnly) { throw '읽기 전용으로 열렸습니다. 다른 창에서 같은 파일을 닫은 후 다시 눌러 주세요.' }
+   if (!$opened.Saved -and !$openAfter) { throw 'Excel에 저장하지 않은 변경이 있습니다. 저장 후 다시 준비해 주세요.' }
+   $canSave = $openedHere -or $opened.Saved
+   switch ($job.Key) {
+    'unit-price'   { Update-ReportDates ($opened.Worksheets.Item('단가')) }
+    'construction' { Update-ReportDates ($opened.Worksheets.Item('공사')) }
+    'jsa'          { Update-JsaDates $opened }
+    default        { throw '지원하지 않는 업무 양식입니다.' }
+   }
+   foreach ($change in $changes) {
+    if ($change.ForceText) { $change.Cell.Value2 = "'"+$change.Text }
+    else { $change.Cell.Value2 = $change.Text }
+   }
+   foreach ($cell in $linkedDates) { [void]$cell.Calculate() }
+   if ($canSave -and ($changes.Count -or $linkedDates.Count)) { $opened.Save() }
+   if ($stage) {
+    $opened.Close($false)
+    $opened = $null
+    [IO.File]::Move($stage,$path)
+    $stage = ''
+    if ($openAfter) { $opened = $excel.Workbooks.Open($path,0,$false) }
+   } elseif (!$openAfter -and $openedHere) {
+    $opened.Close($false)
+    $opened = $null
+   }
+   if ($openAfter -and $opened) { $opened.Activate() }
+  } catch {
+   $failures.Add([IO.Path]::GetFileName([string]$job.Path)+' · '+$_.Exception.Message)
+   if ($openedHere -and $opened) { try { $opened.Close($false) } catch {} }
+  } finally {
+   if ($stage -and [IO.File]::Exists($stage)) { try { [IO.File]::Delete($stage) } catch {} }
+  }
  }
- $excel.Visible = $true
- foreach ($book in $excel.Workbooks) {
-  if ($book.FullName -ieq $path) { $opened = $book; break }
+} catch { $failures.Add($_.Exception.Message) }
+finally {
+ if ($created -and $excel) {
+  try { if (!$openAfter -or !$excel.Workbooks.Count) { $excel.Quit() } } catch {}
  }
- $wasOpen = $null -ne $opened
- if (!$wasOpen) { $opened = $excel.Workbooks.Open($path, 0, $false) }
- if ($opened.ReadOnly) { throw '읽기 전용으로 열렸습니다. 다른 창에서 같은 파일을 닫은 후 다시 눌러 주세요.' }
-
- # Save the date for a clean workbook without saving a user's pending edits.
- $canSave = !$wasOpen -or $opened.Saved
- switch ($key) {
-  'unit-price'   { Update-ReportDates ($opened.Worksheets.Item('단가')) }
-  'construction' { Update-ReportDates ($opened.Worksheets.Item('공사')) }
-  'jsa'          { Update-JsaDates $opened }
-  default        { throw '지원하지 않는 업무 양식입니다.' }
- }
- foreach ($change in $changes) {
-  if ($change.ForceText) { $change.Cell.Value2 = "'"+$change.Text }
-  else { $change.Cell.Value2 = $change.Text }
- }
- foreach ($cell in $linkedDates) { [void]$cell.Calculate() }
- if ($canSave -and ($changes.Count -or $linkedDates.Count)) { $opened.Save() }
- $opened.Activate()
-} catch {
- if ($created -and $null -ne $excel -and $null -eq $opened) {
-  try { $excel.Quit() } catch {}
- }
+}
+if ($failures.Count -or !$openAfter) {
  Add-Type -AssemblyName System.Windows.Forms
- [void][Windows.Forms.MessageBox]::Show(
-  '업무 양식을 열거나 날짜를 변경하지 못했습니다.'+[Environment]::NewLine+$_.Exception.Message+[Environment]::NewLine+$path,
-  '업무 양식 열기')
+ $message = if ($failures.Count) { '준비하지 못했거나 열지 못한 파일:'+[Environment]::NewLine+($failures -join [Environment]::NewLine) }
+            else { $jobs.Count.ToString()+'개 업무 양식을 준비했습니다.' }
+ [void][Windows.Forms.MessageBox]::Show($message,'업무 양식 준비')
 }
 '@
- $worker = $worker.Replace('WORKFORM_PATH_TOKEN', $pathToken).Replace('WORKFORM_KEY_TOKEN', $key).Replace('WORKFORM_DATE_TOKEN', $dateToken)
- $worker = $worker.Replace('WORKFORM_PLAN_TOKEN', $planToken)
- $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($worker))
- Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -ErrorAction Stop `
-  -ArgumentList @('-NoProfile', '-STA', '-EncodedCommand', $encoded)
+ $worker = $worker.Replace('WORKFORM_JOBS_TOKEN',$jobToken).Replace('WORKFORM_DATE_TOKEN',$dateToken)
+ $worker = $worker.Replace('WORKFORM_PLAN_TOKEN',$planToken).Replace('WORKFORM_OPEN_TOKEN',$(if($openAfter){'1'}else{'0'}))
+ $jobFolder = Join-Path $root 'Jobs'
+ [void][IO.Directory]::CreateDirectory($jobFolder)
+ $workerPath = Join-Path $jobFolder ([guid]::NewGuid().ToString('N')+'.txt')
+ try {
+  [IO.File]::WriteAllText($workerPath,$worker,[Text.UTF8Encoding]::new($false))
+  $workerHash = (Get-FileHash -LiteralPath $workerPath).Hash
+  $fileToken = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($workerPath))
+  $launcher = @'
+$ErrorActionPreference='Stop'
+$p=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('WORKER_FILE_TOKEN'))
+try {
+ $bytes=[IO.File]::ReadAllBytes($p)
+ $sha=[Security.Cryptography.SHA256]::Create()
+ try { $hash=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','') } finally { $sha.Dispose() }
+ if ($hash -ne 'WORKER_HASH_TOKEN') { throw '업무 양식 작업 파일이 손상되었습니다.' }
+ $work=[Text.Encoding]::UTF8.GetString($bytes)
+} finally { [IO.File]::Delete($p) }
+& ([scriptblock]::Create($work))
+'@
+  $launcher = $launcher.Replace('WORKER_FILE_TOKEN',$fileToken).Replace('WORKER_HASH_TOKEN',$workerHash)
+  $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($launcher))
+  Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -ErrorAction Stop -ArgumentList @('-NoProfile','-STA','-EncodedCommand',$encoded)
+ } catch {
+  if ([IO.File]::Exists($workerPath)) { [IO.File]::Delete($workerPath) }
+  throw
+ }
 }
 
-function Open-WorkForm($workForm, [switch]$NewCopy, [switch]$OpenFolder) {
- try {
-  $directory = Get-WorkFormDirectory $workForm
-  [void][IO.Directory]::CreateDirectory($directory)
-  if ($OpenFolder) {
-   Start-Process -FilePath $directory -ErrorAction Stop
-   return
-  }
+function Get-WorkFormDates {
   $korea = [TimeZoneInfo]::FindSystemTimeZoneById('Korea Standard Time')
   $today = [TimeZoneInfo]::ConvertTimeFromUtc([datetime]::UtcNow, $korea).Date
   $holidayYears = @{}
   $reportDate = Get-NextKoreanWorkday $today $holidayYears
   $planDate = Get-NextKoreanWorkday $reportDate $holidayYears
+  return [pscustomobject]@{ Work=$reportDate; Plan=$planDate }
+}
+
+function Get-WorkFormJob($workForm,[datetime]$reportDate,[switch]$NewCopy,[string]$CustomTemplate) {
+  $directory = Get-WorkFormDirectory $workForm
+  [void][IO.Directory]::CreateDirectory($directory)
   $dayKey = $reportDate.ToString('yyyy-MM-dd')
   $prefix = $workForm.Title+'-'+$dayKey+'-'
   $document = $null
-  if (!$NewCopy) {
+  if (!$NewCopy -and !$CustomTemplate) {
    $document = Get-ChildItem -LiteralPath $directory -File -Filter ($prefix+'*.xlsx') |
     Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
   }
   if ($document) {
-   $path = $document.FullName
-  } else {
+   return [pscustomobject]@{ Path=$document.FullName; Key=$workForm.Key; Source='' }
+  }
+  $template = $CustomTemplate
+  if (!$template) {
    $template = Join-Path (Join-Path $folder 'Templates') ($workForm.Key+'.xlsx')
    if (!$NewCopy) {
     $previous = Get-ChildItem -LiteralPath $directory -File -Filter ($workForm.Title+'-*.xlsx') |
      Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
     if ($previous) { $template = $previous.FullName }
    }
-   if (![IO.File]::Exists($template)) { throw '양식 파일이 없습니다. 설치 파일을 다시 실행해 주세요.' }
-   $stamp = Get-Date -Format 'HHmmss-fff'
-   $serial = [Guid]::NewGuid().ToString('N').Substring(0,6)
-   $path = Join-Path $directory ($prefix+$stamp+'-'+$serial+'.xlsx')
-   [IO.File]::Copy($template, $path, $false)
   }
-  Open-DatedWorkForm $path $workForm.Key $reportDate $planDate
+  if (![IO.File]::Exists($template)) { throw '선택한 업무 양식 파일을 찾을 수 없습니다.' }
+  $stamp = Get-Date -Format 'HHmmss-fff'
+  $serial = [Guid]::NewGuid().ToString('N').Substring(0,6)
+  $path = Join-Path $directory ($prefix+$stamp+'-'+$serial+'.xlsx')
+  return [pscustomobject]@{ Path=$path; Key=$workForm.Key; Source=$template }
+}
+
+function Open-WorkForm($workForm, [switch]$NewCopy, [switch]$OpenFolder) {
+ try {
+  if ($OpenFolder) {
+   $directory = Get-WorkFormDirectory $workForm
+   [void][IO.Directory]::CreateDirectory($directory)
+   Start-Process -FilePath $directory -ErrorAction Stop
+   return
+  }
+  $dates = Get-WorkFormDates
+  $job = Get-WorkFormJob $workForm $dates.Work -NewCopy:$NewCopy
+  Open-DatedWorkForms @($job) $dates.Work $dates.Plan
  } catch {
   [void][Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, $workForm.Title)
  }
@@ -582,6 +667,12 @@ $reportGroup = New-ReportRibbonGroup '일보' ($ribbonWidth-613) 123 $true
 $safetyGroup = New-ReportRibbonGroup '안전 문서' ($ribbonWidth-490) 184 $true
 $inputGroup = New-ReportRibbonGroup '자동 입력' ($ribbonWidth-306) 162 $true
 $settingsGroup = New-ReportRibbonGroup '관리' ($ribbonWidth-144) 140 $true
+$script:ribbonTools = [Collections.Generic.List[object]]::new()
+$ribbonSections = @(
+ [pscustomobject]@{Id='reports'; Label='일보'; Panel=$reportGroup},
+ [pscustomobject]@{Id='safety'; Label='안전 문서'; Panel=$safetyGroup},
+ [pscustomobject]@{Id='input'; Label='자동 입력'; Panel=$inputGroup}
+)
 
 $addMacro = New-RibbonIcon '즐겨찾기 추가' 0xE710 $favoritesGroup 4 25 '#D9E7FA' '#234C77'
 $favPanel = New-RibbonList $favoritesGroup 36 23 '즐겨찾기'
@@ -592,6 +683,8 @@ $fillButton = New-RibbonItem '자동완성' 0xE8D1 $inputGroup
 $fillButton.SetBounds(81,24,78,26)
 $paletteButton.Add_Click({Toggle-PhrasePalette})
 $fillButton.Add_Click({Fill-Profile})
+Register-RibbonTool 'palette' 'input' '팔레트' $paletteButton { Toggle-PhrasePalette }
+Register-RibbonTool 'fill' 'input' '자동완성' $fillButton { Fill-Profile }
 
 $settingsButton = New-RibbonItem '설정' 0xE713 $settingsGroup
 $settingsButton.SetBounds(7,24,63,26)
@@ -600,6 +693,7 @@ $settingsMenu.Items.Add('내 정보 설정').Add_Click({Edit-Profile})
 $settingsMenu.Items.Add('암호화 백업 내보내기').Add_Click({Export-Backup})
 $settingsMenu.Items.Add('암호화 백업 가져오기').Add_Click({Import-Backup})
 $settingsMenu.Items.Add('저장 경로 확인 또는 변경').Add_Click({Show-StorageSettings})
+$settingsMenu.Items.Add('리본 버튼 편집').Add_Click({Show-RibbonEditor})
 $settingsButton.Add_Click({$settingsMenu.Show($settingsButton,0,$settingsButton.Height)})
 $lookupButton = New-RibbonItem '조회' 0xE721 $settingsGroup
 $lookupButton.SetBounds(73,24,62,26)
@@ -609,6 +703,14 @@ $lookupMenu = New-Object Windows.Forms.ContextMenuStrip
 $lookupMenu.Items.Add('JSA 빈칸 검사').Add_Click({Show-JsaBlankCheck})
 $lookupMenu.Items.Add('날짜별 문서 검색').Add_Click({Show-WorkDocumentSearch})
 $lookupMenu.Items.Add('부서 담당자 조회').Add_Click({Show-DepartmentLookup})
+[void]$lookupMenu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
+$lookupMenu.Items.Add('다음 근무일 양식 준비').Add_Click({Show-WorkBundle})
+$lookupMenu.Items.Add('허가서 · JSA 나란히 보기 및 대조').Add_Click({Show-PermitJsaPanel})
+$lookupMenu.Items.Add('JSA 참여자 조 관리').Add_Click({Show-JsaCrew})
+$lookupMenu.Items.Add('작업별 양식 관리').Add_Click({Show-NamedWorkTemplates})
+$lookupMenu.Items.Add('사진 이름 지정').Add_Click({Show-WorkPhotoCopy})
+$hiddenRibbonMenu = $lookupMenu.Items.Add('숨긴 리본 버튼')
+$hiddenRibbonMenu.Visible = $false
 $lookupButton.Add_Click({$lookupMenu.Show($lookupButton,0,$lookupButton.Height)})
 
 $workForms = @(
@@ -631,16 +733,23 @@ foreach ($workForm in $workForms) {
  if ($workForm.Key -ne 'jsa') { $workTip += [Environment]::NewLine+'날씨: 온산읍 예보 (7Timer! / NOAA GFS)' }
  $tooltips.SetToolTip($button, $workTip)
  $button.Add_Click({ param($sender,$eventArgs) Open-WorkForm $sender.Tag })
+ $section = if ($isJsa) { 'safety' } else { 'reports' }
+ Register-RibbonTool $workForm.Key $section $workForm.Title $button { param($tool) Open-WorkForm $tool.Button.Tag }
 
  $menu = New-Object Windows.Forms.ContextMenuStrip
  $copyItem = $menu.Items.Add('새 작업용 사본 열기')
  $copyItem.Tag = $workForm
  $copyItem.Add_Click({ param($sender,$eventArgs) Open-WorkForm $sender.Tag -NewCopy })
+ $templateItem = $menu.Items.Add('등록한 양식으로 새 사본 열기')
+ $templateItem.Tag = $workForm
+ $templateItem.Add_Click({ param($sender,$eventArgs) Show-WorkBundle $sender.Tag.Key })
  $folderItem = $menu.Items.Add('저장 폴더 열기')
  $folderItem.Tag = $workForm
  $folderItem.Add_Click({ param($sender,$eventArgs) Open-WorkForm $sender.Tag -OpenFolder })
  $button.ContextMenuStrip = $menu
  if ($isJsa) {
+  $menu.Items.Add('허가서 · JSA 나란히 보기 및 대조').Add_Click({ Show-PermitJsaPanel })
+  $menu.Items.Add('참여자 명단 불러오기').Add_Click({ Show-JsaCrew })
   $checkItem = $menu.Items.Add('JSA 빈칸 검사')
   $checkItem.Add_Click({ Show-JsaBlankCheck })
   $compareItem = $menu.Items.Add('JSA 수정 전후 비교')
@@ -650,12 +759,14 @@ foreach ($workForm in $workForms) {
   $compareButton.AccessibleDescription = 'JSA 수정 전후 비교'
   $tooltips.SetToolTip($compareButton, 'JSA 수정 전후 비교')
   $compareButton.Add_Click({ Show-JsaComparison })
+  Register-RibbonTool 'jsa-compare' 'safety' 'JSA 수정 전후 비교' $compareButton { Show-JsaComparison }
  }
  if ($isJsa -and (Get-Command Open-JsaChat -ErrorAction SilentlyContinue)) {
   $gptButton = New-RibbonItem 'GPT' 0xE8BD $safetyGroup
   $gptButton.SetBounds(123,24,54,26)
   $gptButton.AccessibleDescription = '연결한 ChatGPT 대화 열기'
   $gptButton.Add_Click({ Open-JsaChat })
+  Register-RibbonTool 'gpt' 'safety' 'GPT' $gptButton { Open-JsaChat }
   $tooltips.SetToolTip($gptButton, 'JSA를 작성하는 ChatGPT 대화 열기')
   $gptItem = $menu.Items.Add('JSA ChatGPT 대화 열기')
   $gptItem.Add_Click({ Open-JsaChat })
@@ -1282,6 +1393,15 @@ function Get-CapturePoint($eventArgs,$bounds) {
   [Math]::Min($bounds.Bottom,[Math]::Max($bounds.Top,$eventArgs.Y)))
 }
 
+function Get-WorkImageName([datetime]$date,[string]$permit,[string]$kind,[string]$extension) {
+ $clean = ($permit.Trim() -replace '[\x00-\x1f<>:"/\\|?*]','_').Trim([char[]]' .')
+ if ($clean.Length -gt 64) { $clean = $clean.Substring(0,64).TrimEnd([char]'.') }
+ $parts = @($date.ToString('yyyy-MM-dd'))
+ if ($clean) { $parts += $clean }
+ $parts += @($kind,(Get-Date -Format 'HHmmss-fff'))
+ return ($parts -join '-')+$extension
+}
+
 function Show-BrowserCapture {
  $view = $script:activeWeb
  if (!$view.CoreWebView2 -or !$captureButton.Enabled) { return }
@@ -1313,12 +1433,13 @@ function Show-BrowserCapture {
   $hint.SetBounds(10,10,$width-20,21)
   $dialog.Controls.Add($hint)
   $picture = New-Object Windows.Forms.PictureBox
-  $picture.SetBounds(10,35,$width-20,$height-82)
+  $picture.SetBounds(10,35,$width-20,$height-118)
   $picture.Image = $bitmap
   $picture.SizeMode = 'Zoom'
   $picture.Cursor = [Windows.Forms.Cursors]::Cross
   $picture.BackColor = '#EAF0F5'
   $dialog.Controls.Add($picture)
+  $fileFields = New-WorkImageFields $dialog ($height-75) $view
   $save = New-Button 'PNG 저장' $dialog ($width-120) ($height-38) 110 29 '#186751' 'White'
   $copy = New-Button '복사' $dialog ($width-208) ($height-38) 82 29
   $save.Enabled = $false
@@ -1378,7 +1499,7 @@ function Show-BrowserCapture {
       $picker = New-Object Windows.Forms.SaveFileDialog
       try {
        $picker.Filter = 'PNG 이미지 (*.png)|*.png'
-       $picker.FileName = '웹페이지-'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'.png'
+     $picker.FileName = Get-WorkImageName $fileFields.Date.Value $fileFields.Permit.Text '캡처' '.png'
        if ($picker.ShowDialog($dialog) -eq 'OK') {
         $crop.Save($picker.FileName,[Drawing.Imaging.ImageFormat]::Png)
         $dialog.Close()
@@ -1458,6 +1579,109 @@ public static class PmbWorkbookComparison
         return new WorkValues { Cells = cells, Date1904 = date1904 };
     }
 
+    public static void SaveCrewCopy(string source, string target, string sheetName, string[] teams, string[] names)
+    {
+        if (teams.Length != names.Length || names.Length < 1 || names.Length > 6)
+            throw new ArgumentException("참여자는 1명부터 6명까지 입력할 수 있습니다.");
+        if (!string.Equals(Path.GetExtension(source), ".xlsx", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Path.GetExtension(target), ".xlsx", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("참여자 사본은 .xlsx 형식을 사용해 주세요.");
+        if (File.Exists(target)) throw new IOException("새 파일 이름을 선택해 주세요.");
+        string temporary = Path.Combine(Path.GetDirectoryName(target), ".pmb-" + Guid.NewGuid().ToString("N") + ".xlsx");
+        try
+        {
+            using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write))
+                input.CopyTo(output);
+            using (var archive = ZipFile.Open(temporary, ZipArchiveMode.Update))
+            {
+                var sheets = ReadWorksheetPaths(archive);
+                string sheetPath;
+                if (!sheets.TryGetValue(sheetName, out sheetPath)) throw new InvalidDataException("선택한 JSA 시트를 찾을 수 없습니다.");
+                var sheet = ReadPart(archive, sheetPath);
+                if (sheet.Root.Element(Sheet + "sheetProtection") != null)
+                    throw new InvalidDataException("보호된 시트입니다. 편집 가능한 JSA 양식을 선택해 주세요.");
+                var rows = sheet.Root.Element(Sheet + "sheetData").Elements(Sheet + "row")
+                    .ToDictionary(r => (string)r.Attribute("r"));
+                var cells = rows.Values.SelectMany(r => r.Elements(Sheet + "c"))
+                    .ToDictionary(c => (string)c.Attribute("r"), StringComparer.OrdinalIgnoreCase);
+                XElement signature;
+                if (cells.Any(cell => IsSignatureCell(cell.Key) &&
+                    (cell.Value.Element(Sheet + "f") != null || !string.IsNullOrWhiteSpace((string)cell.Value.Element(Sheet + "v")) ||
+                     !string.IsNullOrWhiteSpace(ReadText(cell.Value.Element(Sheet + "is"))))))
+                    throw new InvalidDataException("교육일지 서명 칸에 값이 있습니다. 서명 전 JSA 양식으로 새 사본을 만들어 주세요.");
+                if (!cells.TryGetValue("K24", out signature))
+                    throw new InvalidDataException("교육일지 양식을 찾을 수 없습니다.");
+                var topTeams = new[] { "B7","N7","Z7","B9","N9","Z9" };
+                var topNames = new[] { "H7","T7","AF7","H9","T9","AF9" };
+                for (int i = 0; i < topNames.Length; i++)
+                {
+                    string team = i < teams.Length ? teams[i] : "";
+                    string name = i < names.Length ? names[i] : "";
+                    string row = (25 + i).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    WriteParticipant(rows, cells, "D" + row, team, null);
+                    WriteParticipant(rows, cells, "H" + row, name, null);
+                    WriteParticipant(rows, cells, topTeams[i], team, "D" + row);
+                    WriteParticipant(rows, cells, topNames[i], name, "H" + row);
+                    foreach (var column in new[] { "O", "V", "AC", "AG" })
+                        WriteParticipant(rows, cells, column + row, "", null);
+                }
+                archive.GetEntry(sheetPath).Delete();
+                using (var stream = archive.CreateEntry(sheetPath, CompressionLevel.Optimal).Open())
+                    sheet.Save(stream, SaveOptions.DisableFormatting);
+            }
+            File.Move(temporary, target);
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+    }
+
+    private static bool IsSignatureCell(string address)
+    {
+        return System.Text.RegularExpressions.Regex.IsMatch(address, "^(K|Y|AJ)(2[5-9]|3[01])$");
+    }
+
+    private static int ColumnNumber(string address)
+    {
+        int column = 0;
+        foreach (char letter in address)
+        {
+            if (letter < 'A' || letter > 'Z') break;
+            column = column * 26 + letter - 'A' + 1;
+        }
+        return column;
+    }
+
+    private static void WriteParticipant(Dictionary<string,XElement> rows, Dictionary<string,XElement> cells,
+        string address, string value, string linkedCell)
+    {
+        XElement cell;
+        if (!cells.TryGetValue(address, out cell))
+        {
+            if (string.IsNullOrEmpty(value)) return;
+            int index = 0;
+            while (index < address.Length && !char.IsDigit(address[index])) index++;
+            var row = rows[address.Substring(index)];
+            cell = new XElement(Sheet + "c", new XAttribute("r", address));
+            var next = row.Elements(Sheet + "c").FirstOrDefault(c => ColumnNumber((string)c.Attribute("r")) > ColumnNumber(address));
+            if (next == null) row.Add(cell); else next.AddBeforeSelf(cell);
+            cells.Add(address, cell);
+        }
+        var formula = cell.Element(Sheet + "f");
+        cell.Elements(Sheet + "v").Remove();
+        cell.Elements(Sheet + "is").Remove();
+        if (formula != null)
+        {
+            if (linkedCell == null || !string.Equals(formula.Value.Replace("$", ""), linkedCell, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException(address + " 셀이 다른 계산과 연결되어 있습니다. 다른 양식을 선택해 주세요.");
+            cell.SetAttributeValue("t", "str");
+            formula.AddAfterSelf(new XElement(Sheet + "v", value));
+            return;
+        }
+        cell.SetAttributeValue("t", string.IsNullOrEmpty(value) ? null : "inlineStr");
+        if (!string.IsNullOrEmpty(value))
+            cell.AddFirst(new XElement(Sheet + "is", new XElement(Sheet + "t", value)));
+    }
+
     private static XDocument ReadPart(ZipArchive archive, string path, bool optional = false)
     {
         var entry = archive.GetEntry(path);
@@ -1472,6 +1696,25 @@ public static class PmbWorkbookComparison
             return XDocument.Load(reader);
     }
 
+    private static Dictionary<string,string> ReadWorksheetPaths(ZipArchive archive)
+    {
+        var paths = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        var book = ReadPart(archive, "xl/workbook.xml");
+        var relationships = ReadPart(archive, "xl/_rels/workbook.xml.rels").Root
+            .Elements(Package + "Relationship").ToDictionary(e => (string)e.Attribute("Id"));
+        foreach (var sheet in book.Descendants(Sheet + "sheet"))
+        {
+            var relationship = relationships[(string)sheet.Attribute(Document + "id")];
+            var relationType = (string)relationship.Attribute("Type");
+            if (relationType == null || !relationType.EndsWith("/worksheet", StringComparison.Ordinal)) continue;
+            var target = new Uri(new Uri("https://workbook.local/xl/workbook.xml"), (string)relationship.Attribute("Target"));
+            if (target.Host != "workbook.local" || (string)relationship.Attribute("TargetMode") == "External")
+                throw new InvalidDataException("외부 시트는 열 수 없습니다.");
+            paths.Add((string)sheet.Attribute("name"), Uri.UnescapeDataString(target.AbsolutePath.TrimStart('/')));
+        }
+        return paths;
+    }
+
     private static Dictionary<string,string> ReadCells(string path, bool includeFormula, out bool date1904)
     {
         var cells = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
@@ -1482,18 +1725,11 @@ public static class PmbWorkbookComparison
             var properties = book.Root.Element(Sheet + "workbookPr");
             string dateMode = properties == null ? null : (string)properties.Attribute("date1904");
             date1904 = dateMode == "1" || dateMode == "true";
-            var relationships = ReadPart(archive, "xl/_rels/workbook.xml.rels").Root
-                .Elements(Package + "Relationship").ToDictionary(e => (string)e.Attribute("Id"));
             var stringPart = ReadPart(archive, "xl/sharedStrings.xml", true);
             var strings = stringPart == null ? new string[0] : stringPart.Root.Elements(Sheet + "si").Select(ReadText).ToArray();
-            foreach (var sheet in book.Descendants(Sheet + "sheet"))
+            foreach (var sheet in ReadWorksheetPaths(archive))
             {
-                var relationship = relationships[(string)sheet.Attribute(Document + "id")];
-                var relationType = (string)relationship.Attribute("Type");
-                if (relationType == null || !relationType.EndsWith("/worksheet", StringComparison.Ordinal)) continue;
-                var target = new Uri(new Uri("https://workbook.local/xl/workbook.xml"), (string)relationship.Attribute("Target"));
-                if (target.Host != "workbook.local") throw new InvalidDataException("외부 시트는 비교할 수 없습니다.");
-                var worksheet = ReadPart(archive, Uri.UnescapeDataString(target.AbsolutePath.TrimStart('/')));
+                var worksheet = ReadPart(archive, sheet.Value);
                 foreach (var cell in worksheet.Descendants(Sheet + "c"))
                 {
                     string address = (string)cell.Attribute("r");
@@ -1506,7 +1742,7 @@ public static class PmbWorkbookComparison
                     if (includeFormula && !string.IsNullOrEmpty(formula))
                         value = "=" + formula + (string.IsNullOrEmpty(value) ? "" : "  →  " + value);
                     if (!includeFormula && type == "e") continue;
-                    if (!string.IsNullOrEmpty(value)) cells[(string)sheet.Attribute("name") + Separator + address] = value;
+                    if (!string.IsNullOrEmpty(value)) cells[sheet.Key + Separator + address] = value;
                 }
             }
         }
@@ -1644,6 +1880,672 @@ function New-WorkStatus($parent,[int]$top,[string]$caption) {
  $label.Text = $caption
  $parent.Controls.Add($label)
  return $label
+}
+
+function New-WorkCombo($owner,[int]$x,[int]$y,[int]$width,[string]$name) {
+ $combo = New-Object Windows.Forms.ComboBox
+ $combo.DropDownStyle = 'DropDownList'
+ $combo.AccessibleName = $name
+ $combo.SetBounds($x,$y,$width,25)
+ $owner.Controls.Add($combo)
+ return $combo
+}
+
+function Get-RibbonEditorRows($stored) {
+ for ($sectionIndex=0;$sectionIndex -lt $ribbonSections.Count;$sectionIndex++) {
+  $section = $ribbonSections[$sectionIndex]
+  $placement = $stored | Where-Object Id -eq ('section-'+$section.Id) | Select-Object -First 1
+  $defaults = @($script:ribbonTools | Where-Object Section -eq $section.Id)
+  $rows = @(for ($toolIndex=0;$toolIndex -lt $defaults.Count;$toolIndex++) {
+   $tool = $defaults[$toolIndex]
+   $setting = $stored | Where-Object Id -eq $tool.Id | Select-Object -First 1
+   $index = if ($setting) { [int]$setting.Order } else { 999+$toolIndex }
+   [pscustomobject]@{ Id=$tool.Id; Tool=$tool; Order=$index; Hidden=[bool]($setting -and $setting.Hidden) }
+  })
+  [pscustomobject]@{
+   Id=$section.Id; Label=$section.Label; Panel=$section.Panel
+   Order=$(if($placement){[int]$placement.Order}else{$sectionIndex})
+   Rows=@($rows | Sort-Object -Property Order)
+  }
+ }
+}
+
+function Apply-RibbonSettings($stored) {
+ $sections = @(Get-RibbonEditorRows $stored | Sort-Object Order)
+ foreach ($menuItem in @($hiddenRibbonMenu.DropDownItems)) { $menuItem.Dispose() }
+ $hiddenRibbonMenu.DropDownItems.Clear()
+ $right = $settingsGroup.Left
+ for ($idx=$sections.Count-1;$idx -ge 0;$idx--) {
+  $section = $sections[$idx]
+  $x = 7
+  foreach ($row in $section.Rows) {
+   $tool = $row.Tool
+   $tool.Button.Visible = !$row.Hidden
+   if ($row.Hidden) {
+    $menuItem = $hiddenRibbonMenu.DropDownItems.Add($tool.Label)
+    $menuItem.Tag = $tool
+    $menuItem.Add_Click({param($sender,$e) & ($sender.Tag.Action) $sender.Tag})
+   } else {
+    $tool.Button.Left = $x
+    $x += $tool.Button.Width+4
+   }
+  }
+  $section.Panel.Visible = $x -gt 7
+  if ($x -gt 7) {
+   $section.Panel.Width = [Math]::Max(90,$x+3)
+   $right -= $section.Panel.Width
+   $section.Panel.Left = $right
+  }
+ }
+ $favoritesGroup.Width = [Math]::Max(45,$right-$favoritesGroup.Left)
+ $hiddenRibbonMenu.Visible = $hiddenRibbonMenu.DropDownItems.Count -gt 0
+}
+
+function New-RibbonEditorList($owner,[string]$name,[int]$x,[int]$width) {
+ $list = New-Object Windows.Forms.ListBox
+ $list.AccessibleName = $name
+ $list.SetBounds($x,52,$width,178)
+ $list.IntegralHeight = $false
+ $owner.Controls.Add($list)
+ return $list
+}
+
+function Show-RibbonEditor {
+ $vault = Join-Path $root 'ribbon-layout.vault'
+ $stored = @()
+ try { $stored = Load-Json $vault $null } catch {}
+ $dialog = New-WorkLookupDialog '리본 버튼 편집' 595 360
+ [void](New-WorkStatus $dialog 12 '그룹과 버튼의 순서를 정하고, 메뉴에 둘 버튼을 선택하세요.')
+ $sections = New-RibbonEditorList $dialog '그룹 순서' 12 184
+ $tools = New-RibbonEditorList $dialog '버튼 순서 및 표시 위치' 211 367
+ $sectionUp = New-Button '그룹 ↑' $dialog 12 238 83 28
+ $sectionDown = New-Button '그룹 ↓' $dialog 103 238 83 28
+ $toolUp = New-Button '버튼 ↑' $dialog 211 238 78 28
+ $toolDown = New-Button '버튼 ↓' $dialog 295 238 78 28
+ $showHide = New-Button '리본 / 메뉴 전환' $dialog 383 238 143 28
+ $defaults = New-Button '기본 배치' $dialog 12 311 105 30
+ $save = New-Button '배치 저장' $dialog 462 311 117 30 '#D9E7FA'
+ $status = New-WorkStatus $dialog 280 '메뉴로 옮긴 버튼은 관리 → 조회 → 숨긴 리본 버튼에서 엽니다.'
+ $state = @{ Sections=@(Get-RibbonEditorRows $stored | Sort-Object Order) }
+ $refreshTools = {
+  param([int]$selection=0)
+  $tools.Items.Clear()
+  if ($sections.SelectedIndex -lt 0) { return }
+  foreach ($row in $state.Sections[$sections.SelectedIndex].Rows) {
+   [void]$tools.Items.Add($(if($row.Hidden){'메뉴  ·  '+$row.Tool.Label}else{'리본  ·  '+$row.Tool.Label}))
+  }
+  if ($tools.Items.Count) { $tools.SelectedIndex = [Math]::Min($selection,$tools.Items.Count-1) }
+ }
+ $refreshSections = {
+  param([int]$selection=0)
+  $sections.Items.Clear()
+  foreach ($section in $state.Sections) { [void]$sections.Items.Add($section.Label) }
+  $sections.SelectedIndex = $selection
+ }
+ $sections.Add_SelectedIndexChanged({ & $refreshTools })
+ $sectionUp.Tag = -1
+ $sectionDown.Tag = 1
+ $sectionMove = {
+  param($sender,$e)
+  $at = $sections.SelectedIndex
+  $to = $at + $sender.Tag
+  if ($at -lt 0 -or $to -lt 0 -or $to -ge $state.Sections.Count) { return }
+  $item = $state.Sections[$at]
+  $state.Sections[$at]=$state.Sections[$to]; $state.Sections[$to]=$item
+  & $refreshSections $to
+ }
+ $sectionUp.Add_Click($sectionMove)
+ $sectionDown.Add_Click($sectionMove)
+ $toolUp.Tag = -1
+ $toolDown.Tag = 1
+ $toolMove = {
+  param($sender,$e)
+  if ($sections.SelectedIndex -lt 0) { return }
+  $rows = $state.Sections[$sections.SelectedIndex].Rows
+  $at = $tools.SelectedIndex
+  $to = $at + $sender.Tag
+  if ($at -lt 0 -or $to -lt 0 -or $to -ge $rows.Count) { return }
+  $item=$rows[$at]
+  $rows[$at]=$rows[$to]; $rows[$to]=$item
+  & $refreshTools $to
+ }
+ $toolUp.Add_Click($toolMove)
+ $toolDown.Add_Click($toolMove)
+ $showHide.Add_Click({
+  if ($sections.SelectedIndex -lt 0 -or $tools.SelectedIndex -lt 0) { return }
+  $selected = $state.Sections[$sections.SelectedIndex].Rows[$tools.SelectedIndex]
+  $selected.Hidden = !$selected.Hidden
+  & $refreshTools $tools.SelectedIndex
+ })
+ $defaults.Add_Click({$state.Sections=@(Get-RibbonEditorRows @() | Sort-Object Order); & $refreshSections 0})
+ $save.Add_Click({
+  try {
+   $next = @(for ($i=0;$i -lt $state.Sections.Count;$i++) {
+    $section=$state.Sections[$i]
+    [pscustomobject]@{Id=('section-'+$section.Id);Order=$i;Hidden=$false}
+    for ($j=0;$j -lt $section.Rows.Count;$j++) {
+     $row=$section.Rows[$j]
+     [pscustomobject]@{Id=$row.Id;Order=$j;Hidden=$row.Hidden}
+    }
+   })
+   Save-Json $vault $next
+   Apply-RibbonSettings $next
+   $dialog.Close()
+  } catch { $status.Text=$_.Exception.GetBaseException().Message }
+ })
+ try { & $refreshSections 0; [void]$dialog.ShowDialog($form) } finally { $dialog.Dispose() }
+}
+
+function Show-WorkBundle([string]$preferred = '') {
+ $dates = Get-WorkFormDates
+ $dialog = New-WorkLookupDialog '다음 근무일 양식 준비' 580 260
+ [void](New-WorkStatus $dialog 14 ('작업일 '+$dates.Work.ToString('yyyy-MM-dd')+'   ·   명일 계획 '+$dates.Plan.ToString('yyyy-MM-dd')))
+ $status = New-WorkStatus $dialog 166 '필요한 양식과 사용할 서식을 선택하세요.'
+ $records = @()
+ try { $records = Load-Json (Join-Path $root 'work-templates.vault') $null }
+ catch { $status.Text = '등록한 양식 목록을 읽지 못했습니다. 기본 양식을 사용할 수 있습니다.' }
+ $controls = @(for ($i=0;$i -lt $workForms.Count;$i++) {
+  $descriptor = $workForms[$i]
+  $y = 54+$i*34
+  $check = New-Object Windows.Forms.CheckBox
+  $check.Text = $descriptor.Title
+  $check.Checked = !$preferred -or $descriptor.Key -eq $preferred
+  $check.SetBounds(12,$y,143,26)
+  $dialog.Controls.Add($check)
+  $combo = New-WorkCombo $dialog 163 $y 399 ($descriptor.Title+'에 사용할 서식')
+  [void]$combo.Items.Add($(if($preferred){'기본 양식으로 새 사본'}else{'기존 작업일 파일 또는 기본 양식'}))
+  $options = @($records | Where-Object Kind -eq $descriptor.Key | Sort-Object Name)
+  foreach ($option in $options) { [void]$combo.Items.Add([string]$option.Name) }
+  $combo.SelectedIndex = 0
+  [pscustomobject]@{Check=$check;Combo=$combo;Options=$options;Descriptor=$descriptor}
+ })
+ $openFiles = New-Object Windows.Forms.CheckBox
+ $openFiles.Text = '준비한 파일을 Excel에서 열기'
+ $openFiles.Checked = $true
+ $openFiles.SetBounds(12,213,282,27)
+ $dialog.Controls.Add($openFiles)
+ $prepare = New-Button '선택한 양식 준비' $dialog 412 209 150 32 '#D9E7FA'
+ $prepare.Add_Click({
+  try {
+   $jobs = @(foreach ($row in $controls) {
+    if (!$row.Check.Checked) { continue }
+    $template = ''
+    if ($row.Combo.SelectedIndex -gt 0) { $template = [string]$row.Options[$row.Combo.SelectedIndex-1].Path }
+    Get-WorkFormJob $row.Descriptor $dates.Work -NewCopy:([bool]$preferred) -CustomTemplate $template
+   })
+   if (!$jobs.Count) { $status.Text = '준비할 양식을 하나 이상 선택하세요.'; return }
+   Open-DatedWorkForms $jobs $dates.Work $dates.Plan $openFiles.Checked
+   $dialog.Close()
+  } catch { $status.Text = $_.Exception.Message }
+ })
+ try { [void]$dialog.ShowDialog($form) } finally { $dialog.Dispose() }
+}
+
+function Show-NamedWorkTemplates {
+ $vault = Join-Path $root 'work-templates.vault'
+ try {
+  Initialize-JsaComparison
+  $records = Load-Json $vault $null
+ } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'작업별 양식 관리'); return }
+ $dialog = New-WorkLookupDialog '작업별 양식 관리' 652 385
+ $kind = New-WorkCombo $dialog 12 11 124 '양식 종류'
+ foreach ($descriptor in $workForms) { [void]$kind.Items.Add($descriptor.Title) }
+ $kind.SelectedIndex = 0
+ $name = New-Object Windows.Forms.TextBox
+ $name.SetBounds(146,11,278,25)
+ $name.AccessibleName = '작업별 양식 이름'
+ $name.MaxLength = 60
+ $dialog.Controls.Add($name)
+ $register = New-Button '엑셀 서식 등록' $dialog 435 9 140 28 '#D9E7FA'
+ $status = New-WorkStatus $dialog 46 '종류를 선택하고 이름을 입력한 뒤 원본 .xlsx를 등록하세요.'
+ $grid = New-WorkLookupGrid $dialog 76 252 @('종류','작업별 양식','등록한 파일')
+ $state = @{ Records=$records }
+ $refresh = {
+  $grid.Rows.Clear()
+  foreach ($entry in ($state.Records | Sort-Object Kind,Name)) {
+   $descriptor = $workForms | Where-Object Key -eq $entry.Kind | Select-Object -First 1
+   if (!$descriptor) { continue }
+   [void]$grid.Rows.Add([object[]]@($descriptor.Title,$entry.Name,$entry.FileName))
+  }
+ }
+ $register.Add_Click({
+  $picker = New-Object Windows.Forms.OpenFileDialog
+  try {
+   if (!$name.Text.Trim()) { $status.Text='등록할 양식의 이름을 입력하세요.';return }
+   $picker.Filter = 'Excel 양식 (*.xlsx)|*.xlsx'
+   if ($picker.ShowDialog($dialog) -ne 'OK') { return }
+   $descriptor = $workForms[$kind.SelectedIndex]
+   $snapshot = [PmbWorkbookComparison]::ReadValues($picker.FileName)
+   $entries = @(Get-WorkDocumentEntries $snapshot | Where-Object Kind -eq $descriptor.Label)
+   if (!$entries.Count) { throw '선택한 종류의 표준 양식 셀을 찾을 수 없습니다.' }
+   if ($descriptor.Key -eq 'jsa' -and '일반JSA' -notin @(Get-JsaSheets $snapshot)) {
+    throw '날짜를 연결할 일반JSA 시트가 포함된 양식을 선택하세요.'
+   }
+   $templateFolder = Join-Path $root 'CustomWorkTemplates'
+   [void][IO.Directory]::CreateDirectory($templateFolder)
+   $path = Join-Path $templateFolder ([guid]::NewGuid().ToString('N')+'.xlsx')
+   [IO.File]::Copy($picker.FileName,$path,$false)
+   $entryName = $name.Text.Trim()
+   $next = @($state.Records | Where-Object { $_.Kind -ne $descriptor.Key -or $_.Name -ne $entryName })
+   $next += [pscustomobject]@{ Kind=$descriptor.Key;Name=$entryName;Path=$path;FileName=[IO.Path]::GetFileName($picker.FileName) }
+   try { Save-Json $vault $next } catch { [IO.File]::Delete($path); throw }
+   $state.Records = $next
+   & $refresh
+   $status.Text = '등록했습니다. 양식 준비 창에서 선택할 수 있습니다.'
+  } catch { $status.Text = $_.Exception.GetBaseException().Message }
+  finally { $picker.Dispose() }
+ })
+ $openBundle = New-Button '양식 준비 열기' $dialog 12 340 138 29
+ $openBundle.Anchor = 'Bottom,Left'
+ $openBundle.Add_Click({ Show-WorkBundle })
+ try { & $refresh; [void]$dialog.ShowDialog($form) } finally { $dialog.Dispose() }
+}
+
+function Select-WorkWorkbook($owner,[string]$caption,[string]$filter) {
+ $picker = New-Object Windows.Forms.OpenFileDialog
+ try {
+  $picker.Title = $caption
+  $picker.Filter = $filter
+  if ($picker.ShowDialog($owner) -eq 'OK') { return $picker.FileName }
+ } finally { $picker.Dispose() }
+}
+
+function Select-JsaSheet($owner,$snapshot,[string]$preferred='') {
+ $names = @(Get-JsaSheets $snapshot | Sort-Object)
+ if (!$names.Count) { throw '이 파일에서 JSA 시트를 찾을 수 없습니다.' }
+ if ($names.Count -eq 1) { return $names[0] }
+ $picker = New-WorkLookupDialog 'JSA 시트 선택' 358 116
+ $choices = New-WorkCombo $picker 12 16 334 '작업에 사용할 JSA 시트'
+ $choices.Items.AddRange([object[]]$names)
+ if ($preferred -and $choices.Items.Contains($preferred)) { $choices.SelectedItem = $preferred }
+ $ok = New-Button '선택' $picker 247 65 98 28 '#D9E7FA'
+ $ok.Enabled = $choices.SelectedIndex -ge 0
+ $ok.DialogResult = 'OK'
+ $picker.AcceptButton = $ok
+ $choices.Add_SelectedIndexChanged({$ok.Enabled=$choices.SelectedIndex -ge 0})
+ try {
+  if ($picker.ShowDialog($owner) -eq 'OK') { return [string]$choices.SelectedItem }
+ } finally { $picker.Dispose() }
+}
+
+function Read-CrewRows($lines) {
+ $members = @(foreach ($line in $lines) {
+  if (!$line.Trim()) { continue }
+  $pieces = $line -split '\|',3
+  if ($pieces.Count -ne 2 -or !$pieces[0].Trim() -or !$pieces[1].Trim()) {
+   throw '한 줄에 소속 | 이름 형식으로 입력하세요.'
+  }
+  [pscustomobject]@{ Team=$pieces[0].Trim(); Name=$pieces[1].Trim() }
+ })
+ if (!$members.Count -or $members.Count -gt 6) { throw '조에 참여자를 1명부터 6명까지 입력하세요.' }
+ return $members
+}
+
+function Show-JsaCrew([string]$suggestedFile='', [string]$suggestedSheet='') {
+ $vault = Join-Path $root 'jsa-crews.vault'
+ try {
+  Initialize-JsaComparison
+  $records = Load-Json $vault $null
+ } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'JSA 참여자 조'); return }
+ $dialog = New-WorkLookupDialog 'JSA 참여자 조 관리' 548 361
+ $groups = New-WorkCombo $dialog 12 10 194 '저장한 참여자 조'
+ $name = New-Object Windows.Forms.TextBox
+ $name.SetBounds(218,10,203,25)
+ $name.AccessibleName = '참여자 조 이름'
+ $name.MaxLength = 60
+ $dialog.Controls.Add($name)
+ $storeCrew = New-Button '조 저장' $dialog 431 9 104 28
+ [void](New-WorkStatus $dialog 49 '한 줄에 소속 | 이름 형식으로 입력하세요. 한 조는 최대 6명입니다.')
+ $membersBox = New-Object Windows.Forms.TextBox
+ $membersBox.Multiline = $true
+ $membersBox.ScrollBars = 'Vertical'
+ $membersBox.SetBounds(12,79,523,169)
+ $membersBox.Anchor = 'Top,Bottom,Left,Right'
+ $membersBox.AccessibleName = '참여자 소속과 이름'
+ $dialog.Controls.Add($membersBox)
+ $status = New-WorkStatus $dialog 258 '참여자와 교육일지 명단을 선택한 시트의 새 사본에 저장합니다.'
+ $status.Anchor = 'Bottom,Left,Right'
+ $apply = New-Button 'JSA에 넣고 새 사본 저장' $dialog 321 310 215 31 '#D9E7FA'
+ $apply.Anchor = 'Bottom,Right'
+ $state = @{ Records=$records }
+ $refresh = {
+  param([string]$selected='')
+  $groups.Items.Clear()
+  [void]$groups.Items.Add('새 조 입력')
+  foreach ($record in $state.Records) { [void]$groups.Items.Add([string]$record.Name) }
+  $groups.SelectedIndex = [Math]::Max(0,$groups.Items.IndexOf($selected))
+ }
+ $groups.Add_SelectedIndexChanged({
+  if ($groups.SelectedIndex -lt 0) { return }
+  if (!$groups.SelectedIndex) { $name.Clear();$membersBox.Clear();return }
+  $record = $state.Records[$groups.SelectedIndex-1]
+  $name.Text = $record.Name
+  $membersBox.Lines = [string[]]@(foreach ($member in $record.Members) { $member.Team+' | '+$member.Name })
+ })
+ $storeCrew.Add_Click({
+  try {
+   $members = @(Read-CrewRows $membersBox.Lines)
+   $teamName = $name.Text.Trim()
+   if (!$teamName) { throw '저장할 조 이름을 입력하세요.' }
+   $next = @($state.Records | Where-Object Name -ne $teamName)
+   $next += [pscustomobject]@{ Name=$teamName; Members=$members }
+   Save-Json $vault $next
+   $state.Records = $next
+   & $refresh $teamName
+   $status.Text = $members.Count.ToString()+'명의 참여자 조를 저장했습니다.'
+  } catch { $status.Text = $_.Exception.GetBaseException().Message }
+ })
+ $apply.Add_Click({
+  try {
+   $members = @(Read-CrewRows $membersBox.Lines)
+   $source = $suggestedFile
+   if (!$source) { $source = Select-WorkWorkbook $dialog '참여자를 넣을 JSA 선택' 'Excel 통합문서 (*.xlsx)|*.xlsx' }
+   if (!$source) { return }
+   $snapshot = [PmbWorkbookComparison]::ReadValues($source)
+   $sheet = Select-JsaSheet $dialog $snapshot $suggestedSheet
+   if (!$sheet) { return }
+   $picker = New-Object Windows.Forms.SaveFileDialog
+   try {
+    $picker.Filter = 'Excel 통합문서 (*.xlsx)|*.xlsx'
+    $picker.InitialDirectory = [IO.Path]::GetDirectoryName($source)
+    $picker.FileName = [IO.Path]::GetFileNameWithoutExtension($source)+'-참여자초안-'+(Get-Date -Format 'HHmmss')+'.xlsx'
+    if ($picker.ShowDialog($dialog) -ne 'OK') { return }
+    $teams = [string[]]@($members | ForEach-Object Team)
+    $names = [string[]]@($members | ForEach-Object Name)
+    [PmbWorkbookComparison]::SaveCrewCopy($source,$picker.FileName,$sheet,$teams,$names)
+    $status.Text = '초안을 저장했습니다. · '+$sheet+' · '+[IO.Path]::GetFileName($picker.FileName)
+   } finally { $picker.Dispose() }
+  } catch { $status.Text = $_.Exception.GetBaseException().Message }
+ })
+ try { & $refresh; [void]$dialog.ShowDialog($form) } finally { $dialog.Dispose() }
+}
+
+function New-WorkEntry($owner,[string]$name,[int]$x,[int]$y,[int]$width,[int]$height=24) {
+ $entry = New-Object Windows.Forms.TextBox
+ $entry.AccessibleName = $name
+ $entry.Multiline = $height -gt 28
+ $entry.SetBounds($x,$y,$width,$height)
+ $owner.Controls.Add($entry)
+ return $entry
+}
+
+function New-WorkImageFields($owner,[int]$y,$view) {
+ $dateCaption = New-Object Windows.Forms.Label
+ $dateCaption.Text = '작업일'
+ $dateCaption.SetBounds(12,$y+4,47,20)
+ $owner.Controls.Add($dateCaption)
+ $date = New-Object Windows.Forms.DateTimePicker
+ $date.Format = 'Custom'
+ $date.CustomFormat = 'yyyy-MM-dd'
+ $date.AccessibleName = '파일명에 넣을 작업일'
+ $date.SetBounds(64,$y,132,25)
+ $owner.Controls.Add($date)
+ $permitCaption = New-Object Windows.Forms.Label
+ $permitCaption.Text = '허가번호'
+ $permitCaption.SetBounds(211,$y+4,59,20)
+ $owner.Controls.Add($permitCaption)
+ $permit = New-WorkEntry $owner '파일명에 넣을 허가번호' 276 $y ([Math]::Max(64,[Math]::Min(245,$owner.ClientSize.Width-286)))
+ $permit.MaxLength = 90
+ $comparison = $script:permitJsa
+ if ($comparison -and $view -and $comparison.View -eq $view -and $comparison.Url -eq [string]$view.Source) {
+  $permit.Text = $comparison.Permit.Text.Trim()
+  $actualDate = Convert-PermitDate $comparison.Date.Text
+  if ($actualDate) { $date.Value = $actualDate }
+ }
+ return [pscustomobject]@{Date=$date;Permit=$permit}
+}
+
+function Show-WorkPhotoCopy {
+ $dialog = New-WorkLookupDialog '작업 사진 이름 지정' 540 216
+ [void](New-WorkStatus $dialog 12 '사진을 선택하면 작업일과 허가번호를 붙인 사본을 저장합니다.')
+ $fields = New-WorkImageFields $dialog 53 $script:activeWeb
+ $status = New-WorkStatus $dialog 94 ''
+ $photos = New-Button '사진 선택 및 저장' $dialog 372 159 153 30 '#D9E7FA'
+ $photos.Add_Click({
+  $source = New-Object Windows.Forms.OpenFileDialog
+  $destination = New-Object Windows.Forms.FolderBrowserDialog
+  $saved = 0
+  try {
+   $source.Multiselect = $true
+   $source.Filter = '사진 (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.tif;*.tiff;*.heic)|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.tif;*.tiff;*.heic'
+   if ($source.ShowDialog($dialog) -ne 'OK') { return }
+   if ($destination.ShowDialog($dialog) -ne 'OK') { return }
+   foreach ($file in $source.FileNames) {
+    $name = Get-WorkImageName $fields.Date.Value $fields.Permit.Text ('사진-'+($saved+1).ToString('D2')) ([IO.Path]::GetExtension($file))
+    [IO.File]::Copy($file,(Join-Path $destination.SelectedPath $name),$false)
+    $saved++
+   }
+   $status.Text = $saved.ToString()+'개 사진 사본을 저장했습니다.'
+  } catch { $status.Text = $saved.ToString()+'개 저장 후 중단 · '+$_.Exception.GetBaseException().Message }
+  finally { $destination.Dispose();$source.Dispose() }
+ })
+ try { [void]$dialog.ShowDialog($form) } finally { $dialog.Dispose() }
+}
+
+function Convert-PermitDate([string]$value) {
+ if ($value.Trim() -match '^(\d{4})(\d{2})(\d{2})$') {
+  $value = $Matches[1]+'-'+$Matches[2]+'-'+$Matches[3]
+ }
+ $parsed = Convert-WorkDate $value
+ if ($parsed -and $parsed.Year -ge 2000 -and $parsed.Year -le 2200) { return $parsed }
+ return $null
+}
+
+function Get-ComparableWorkText([string]$value) {
+ return ($value.Normalize([Text.NormalizationForm]::FormKC) -replace '\s+',' ').Trim()
+}
+
+function Update-PermitJsaPanel($comparison) {
+ $comparison.Grid.Rows.Clear()
+ $sheet = [string]$comparison.Sheet.SelectedItem
+ if (!$comparison.Snapshot -or !$sheet) { return }
+ if ($comparison.Mode.SelectedIndex -eq 1) {
+  $comparison.Grid.Columns[1].HeaderText = '셀'
+  $comparison.Grid.Columns[2].HeaderText = '저장된 내용'
+  $comparison.Grid.Columns[3].Visible = $false
+  $fields = @(@('허가번호','H3'),@('작업부서','Z3'),@('작업명','H4'),@('작업일','Z4'),@('장비','H10'),@('노출물질','Z10'))
+  foreach ($field in $fields) {
+   [void]$comparison.Grid.Rows.Add([object[]]@($field[0],$field[1],(Get-WorkCell $comparison.Snapshot $sheet $field[1]),''))
+  }
+  foreach ($row in @(7,9)) {
+   foreach ($pair in @(@('B','H'),@('N','T'),@('Z','AF'))) {
+    $team = Get-WorkCell $comparison.Snapshot $sheet ($pair[0]+$row)
+    $name = Get-WorkCell $comparison.Snapshot $sheet ($pair[1]+$row)
+    if ((Test-JsaValue $name) -or (Test-JsaValue $team)) {
+     [void]$comparison.Grid.Rows.Add([object[]]@('참여자',($pair[1]+$row),(($team+' '+$name).Trim()),''))
+    }
+   }
+  }
+  foreach ($row in 12..21) {
+   foreach ($field in @(@('작업단계','B'),@('위험요소','H'),@('안전조치','T'))) {
+    $cell = $field[1]+$row
+    $value = Get-WorkCell $comparison.Snapshot $sheet $cell
+    if ($value) { [void]$comparison.Grid.Rows.Add([object[]]@($field[0],$cell,$value,'')) }
+   }
+  }
+  return
+ }
+ $comparison.Grid.Columns[1].HeaderText = '허가서'
+ $comparison.Grid.Columns[2].HeaderText = 'JSA'
+ $comparison.Grid.Columns[3].Visible = $true
+ $permit = $comparison.Permit.Text
+ $jobName = $comparison.Job.Text
+ $date = Convert-PermitDate $comparison.Date.Text
+ $jsaDate = Convert-WorkDate (Get-WorkCell $comparison.Snapshot $sheet 'Z4') $comparison.Snapshot.Date1904
+ $fields = @(
+  @('허가번호',$permit,(Get-WorkCell $comparison.Snapshot $sheet 'H3')),
+  @('작업명',$jobName,(Get-WorkCell $comparison.Snapshot $sheet 'H4')),
+  @('작업일',$(if($date){$date.ToString('yyyy-MM-dd')}),$(if($jsaDate){$jsaDate.ToString('yyyy-MM-dd')}))
+ )
+ foreach ($field in $fields) {
+  $a = Get-ComparableWorkText ([string]$field[1])
+  $b = Get-ComparableWorkText ([string]$field[2])
+  $result = if (!(Test-JsaValue $a) -or !(Test-JsaValue $b)) { '확인 필요' }
+            elseif ($a -ieq $b) { '일치' } else { '다름' }
+  [void]$comparison.Grid.Rows.Add([object[]]@($field[0],$a,$b,$result))
+ }
+}
+
+function Read-PermitWebFields($comparison) {
+ $view = $script:activeWeb
+ if (!$view -or !$view.CoreWebView2) { $comparison.Status.Text = '작업허가서 탭을 먼저 여세요.'; return }
+ $source = [string]$view.Source
+ $readScript = @'
+(() => {
+ const fields = {Permit:['허가번호'],Job:['작업명내용','작업명','작업내용'],Date:['작업일자','작업일']};
+ const controls='input:not([type=hidden]):not([type=password]):not([type=button]):not([type=checkbox]):not([type=radio]),textarea,[role=textbox],[contenteditable=true]';
+ const visible = node => node && node.getClientRects().length &&
+   getComputedStyle(node).visibility!=='hidden';
+ const normalize = value => value.normalize('NFKC').replace(/[\s*＊:：()（）]/g,'');
+ const valueOf = node => {
+   if (!visible(node)) return '';
+   const value=(node.value ?? node.innerText ?? '').trim();
+   return value.length<=250 && !/^(선택|선택하세요|직접입력|-)$/.test(value) ? value : '';
+ };
+ function candidates(container, directText) {
+   if (!visible(container)) return [];
+   if (container.matches(controls)) return [valueOf(container)].filter(Boolean);
+   const found=[...container.querySelectorAll(controls)].map(valueOf).filter(Boolean);
+   if (!found.length && directText && !container.querySelector('label,dt,th')) return [valueOf(container)].filter(Boolean);
+   return found;
+ }
+ function valueNear(label) {
+   const id = label.getAttribute('for');
+   if (id) {
+     const direct=valueOf(document.getElementById(id));
+     if(direct) return [direct];
+   }
+   const contained=candidates(label,false);
+   if (contained.length) return contained;
+   const heading=normalize(label.innerText || '');
+   for (let item=label, steps=0; item && steps<3; item=item.parentElement,steps++) {
+     const adjacent=item.nextElementSibling;
+     if (adjacent) return candidates(adjacent,adjacent.matches('dd,td,[data-value]'));
+     // Only climb through wrappers that contain this label alone.
+     if (normalize(item.parentElement?.innerText || '') !== heading) break;
+   }
+   return [];
+ }
+ const layers=[...document.querySelectorAll('[role=dialog],.el-dialog,.ant-modal,.modal.show')].filter(visible);
+ const scope=layers.length ? layers[layers.length-1] : document;
+ const result={};
+ const labels=[...scope.querySelectorAll('label,th,dt,span,div')].filter(node =>
+   visible(node) && node.childElementCount<3 && (node.innerText || '').length<=28);
+ for(const [name,alternatives] of Object.entries(fields)){
+   const values = new Set();
+   for(const label of labels){
+     const heading=normalize(label.innerText || '');
+     if(!alternatives.includes(heading)) continue;
+     if(label.matches('div,span') && (label.querySelector(controls) ||
+       [...label.querySelectorAll('label,th,dt,span,div')].some(child => normalize(child.innerText || '')===heading))) continue;
+     for(const value of valueNear(label)){
+       if(name==='Date' && !/^\d{4}(?:\d{4}|\s*[.\-/년]\s*\d{1,2}\s*[.\-/월]\s*\d{1,2})/.test(value)) continue;
+       values.add(value);
+     }
+   }
+   result[name]=values.size===1 ? [...values][0] : '';
+ }
+ return result;
+})()
+'@
+ $task = $view.CoreWebView2.ExecuteScriptAsync($readScript)
+ $clock = [Diagnostics.Stopwatch]::StartNew()
+ while (!$task.IsCompleted -and $clock.ElapsedMilliseconds -lt 4000) {
+  [Windows.Forms.Application]::DoEvents()
+  Start-Sleep -Milliseconds 15
+ }
+ if (!$task.IsCompleted) { throw '페이지가 응답하지 않습니다. 잠시 후 다시 읽거나 직접 입력하세요.' }
+ if ($view -ne $script:activeWeb -or $source -ne [string]$view.Source) { throw '페이지가 바뀌었습니다. 현재 허가서 화면에서 다시 읽어 주세요.' }
+ $fields = ConvertFrom-Json ($task.GetAwaiter().GetResult())
+ $comparison.View = $view
+ $comparison.Url = $source
+ $comparison.Permit.Text = [string]$fields.Permit
+ $comparison.Job.Text = [string]$fields.Job
+ $date = Convert-PermitDate ([string]$fields.Date)
+ $comparison.Date.Text = if ($date) { $date.ToString('yyyy-MM-dd') } else { '' }
+ $comparison.Status.Text = if ($fields.Permit -and $fields.Job -and $date) { '웹페이지에서 읽었습니다. 표시된 값을 확인하세요.' }
+                           else { '읽히지 않은 칸은 왼쪽 허가서를 보고 입력하세요.' }
+ Update-PermitJsaPanel $comparison
+}
+
+function Show-PermitJsaPanel {
+ if ($script:permitJsa) { $script:permitJsa.Panel.Show();return }
+ try { Initialize-JsaComparison }
+ catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'허가서·JSA 대조'); return }
+ $panel = New-Object Windows.Forms.Panel
+ $panel.Dock = 'Right'
+ $panel.Width = 402
+ $panel.Height = $browserViewport.Height
+ $panel.BackColor = '#F3F6FA'
+ $panel.AccessibleName = '허가서와 JSA 나란히 보기'
+ [void](New-WorkStatus $panel 12 '허가서 · JSA 대조')
+ $close = New-Button '닫기' $panel 339 8 52 27
+ $read = New-Button '웹 허가서 읽기' $panel 12 44 111 28 '#D9E7FA'
+ $pick = New-Button 'JSA 파일 선택' $panel 131 44 108 28
+ $crew = New-Button '참여자 조' $panel 247 44 78 28
+ [void](New-WorkStatus $panel 82 '허가번호')
+ [void](New-WorkStatus $panel 114 '작업명')
+ [void](New-WorkStatus $panel 167 '작업일')
+ $number = New-WorkEntry $panel '허가서 허가번호' 80 80 311
+ $job = New-WorkEntry $panel '허가서 작업명' 80 111 311 46
+ $date = New-WorkEntry $panel '허가서 작업일' 80 165 311
+ $fileLabel = New-WorkStatus $panel 200 'JSA 파일을 선택하세요.'
+ $sheet = New-WorkCombo $panel 12 227 222 '확인할 JSA 시트'
+ $mode = New-WorkCombo $panel 241 227 150 'JSA 확인 방식'
+ $mode.Items.AddRange([object[]]@('허가서와 대조','JSA 시트 미리보기'))
+ $mode.SelectedIndex = 0
+ $status = New-WorkStatus $panel 259 '왼쪽에 허가서를 열고 위 버튼으로 값을 읽으세요.'
+ $grid = New-WorkLookupGrid $panel 286 ([Math]::Max(80,$panel.Height-299)) @('항목','허가서','JSA','결과')
+ $grid.Columns[0].FillWeight = 68
+ $grid.Columns[1].FillWeight = 123
+ $grid.Columns[2].FillWeight = 123
+ $grid.Columns[3].FillWeight = 67
+ $grid.DefaultCellStyle.WrapMode = 'True'
+ $grid.AutoSizeRowsMode = 'AllCells'
+ $comparison = [pscustomobject]@{
+  Panel=$panel; Permit=$number; Job=$job; Date=$date; Sheet=$sheet; Status=$status; Mode=$mode
+  Grid=$grid; FileLabel=$fileLabel; Snapshot=$null; Path=''; View=$script:activeWeb; Url=[string]$script:activeWeb.Source
+ }
+ foreach ($control in @($close,$read,$pick,$crew,$number,$job,$date,$sheet,$mode)) { $control.Tag = $comparison }
+ $close.Add_Click({param($sender,$e) $sender.Tag.Panel.Hide()})
+ $read.Add_Click({
+  param($sender,$e)
+  $sender.Enabled = $false
+  try { Read-PermitWebFields $sender.Tag }
+  catch { $sender.Tag.Status.Text = $_.Exception.GetBaseException().Message }
+  finally { $sender.Enabled = $true }
+ })
+ $pick.Add_Click({
+  param($sender,$e)
+  $current = $sender.Tag
+  try {
+   $path = Select-WorkWorkbook $form '대조할 JSA 파일' 'Excel 통합문서 (*.xlsx;*.xlsm)|*.xlsx;*.xlsm'
+   if (!$path) { return }
+   $snapshot = [PmbWorkbookComparison]::ReadValues($path)
+   $names = @(Get-JsaSheets $snapshot | Sort-Object)
+   if (!$names.Count) { throw '이 파일에서 JSA 시트를 찾을 수 없습니다.' }
+   $current.Snapshot=$snapshot
+   $current.Path=$path
+   $current.FileLabel.Text=[IO.Path]::GetFileName($path)
+   $current.Sheet.Items.Clear()
+   $current.Sheet.Items.AddRange([object[]]$names)
+   if ($names.Count -eq 1) { $current.Sheet.SelectedIndex=0 }
+   else { $current.Status.Text='위 목록에서 대조할 JSA 시트를 선택하세요.' }
+   Update-PermitJsaPanel $current
+  } catch { $current.Status.Text = $_.Exception.GetBaseException().Message }
+ })
+ $crew.Add_Click({param($sender,$e)
+  Show-JsaCrew $sender.Tag.Path ([string]$sender.Tag.Sheet.SelectedItem)
+ })
+ $sheet.Add_SelectedIndexChanged({ param($sender,$e) Update-PermitJsaPanel $sender.Tag })
+ $mode.Add_SelectedIndexChanged({ param($sender,$e) Update-PermitJsaPanel $sender.Tag })
+ foreach ($entry in @($number,$job,$date)) {
+  $entry.Add_TextChanged({param($sender,$e) Update-PermitJsaPanel $sender.Tag})
+ }
+ $script:permitJsa = $comparison
+ $form.Controls.Add($panel)
+ $form.Controls.SetChildIndex($panel,1)
+ $form.PerformLayout()
 }
 
 function Close-WorkSuggestions($suggestionUi) {
@@ -2076,7 +2978,7 @@ function Show-WorkDocumentSearch {
    if (![IO.Directory]::Exists($location.Path)) { continue }
    try {
     foreach ($file in (Get-ChildItem -LiteralPath $location.Path -File -ErrorAction Stop)) {
-     if ($file.Name.StartsWith('~$') -or $file.Extension -notin @('.xlsx','.xlsm')) { continue }
+     if ($file.Name.StartsWith('~$') -or $file.Name.StartsWith('.pmb-') -or $file.Extension -notin @('.xlsx','.xlsm')) { continue }
      if ($paths.Add($file.FullName)) { $state.Queue.Enqueue(@{File=$file;Kind=$location.Kind}) }
     }
    } catch { $state.Failed++ }
@@ -2088,9 +2990,12 @@ function Show-WorkDocumentSearch {
  }
  $timer.Add_Tick({
   for ($i=0; $i -lt 3 -and $state.Queue.Count; $i++) {
-   $document = Read-WorkDocument ($state.Queue.Dequeue())
-   if ($document.ReadError) { $state.Failed++ }
-   if ($document.Entries.Count) { $state.Documents.Add($document) }
+   $candidate = $state.Queue.Dequeue()
+   try {
+    $document = Read-WorkDocument $candidate
+    if ($document.ReadError) { $state.Failed++ }
+    if ($document.Entries.Count) { $state.Documents.Add($document) }
+   } catch { $state.Failed++ }
   }
   if ($state.Queue.Count) {
    $status.Text = '저장된 파일 읽기 '+($state.Total-$state.Queue.Count)+' / '+$state.Total
@@ -2335,8 +3240,9 @@ function Toggle-PhrasePalette($target = $null) {
   $point = [Windows.Forms.Cursor]::Position
   $area = [Windows.Forms.Screen]::FromHandle($target.Window).WorkingArea
  } else {
-  $point = $paletteButton.PointToScreen([Drawing.Point]::new(0, $paletteButton.Height + 5))
-  $area = [Windows.Forms.Screen]::FromControl($paletteButton).WorkingArea
+  $anchor = if ($paletteButton.Visible) { $paletteButton } else { $lookupButton }
+  $point = $anchor.PointToScreen([Drawing.Point]::new(0, $anchor.Height + 5))
+  $area = [Windows.Forms.Screen]::FromControl($anchor).WorkingArea
  }
  $x = [Math]::Max($area.Left, [Math]::Min($point.X, $area.Right - $palette.Width))
  $y = [Math]::Max($area.Top, [Math]::Min($point.Y, $area.Bottom - $palette.Height))
@@ -2799,16 +3705,20 @@ function Check-Update {
  $stamp=[Guid]::NewGuid().ToString('N')
  try {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
-  $m=Invoke-RestMethod "$baseUrl/update.json" -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.4'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  $headers=@{'Cache-Control'='no-cache'}
+  $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
+  if([version]$m.version -le [version]'2.7.5'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
    [pscustomobject]@{Name='home.html'; Path=(Join-Path $root 'home.html'); Hash=$m.homeSha}
-  )
+  ) | Where-Object { ![IO.File]::Exists($_.Path) -or (Get-FileHash -LiteralPath $_.Path).Hash -ne $_.Hash }
+  $files = @($files)
+  if (!$files.Count) { $tooltips.SetToolTip($update,'현재 파일이 최신 업데이트와 일치합니다.'); return }
   foreach($item in $files){
    $tmp=$item.Path+'.'+$stamp+'.update'
-   Invoke-WebRequest -UseBasicParsing "$baseUrl/$($item.Name)" -OutFile $tmp -TimeoutSec 30
-   if((Get-FileHash $tmp).Hash -ne $item.Hash){throw '업데이트 파일 검증 실패'}
+   Invoke-WebRequest -UseBasicParsing "$baseUrl/$($item.Name)" -Headers $headers -OutFile $tmp -TimeoutSec 30
+   if((Get-FileHash -LiteralPath $tmp).Hash -ne $item.Hash){throw '업데이트 파일 검증 실패'}
    if($item.Name -eq 'MacroBrowser.ps1'){
     $tokens=$null;$errors=$null
     [void][System.Management.Automation.Language.Parser]::ParseFile($tmp,[ref]$tokens,[ref]$errors)
@@ -2858,6 +3768,7 @@ Render-Favorites;Render-Phrases
 [Microsoft.Web.WebView2.Core.CoreWebView2Environment]::SetLoaderDllFolderPath($deps)
 $form.WindowState='Maximized'
 [void]$form.Handle
+try { Apply-RibbonSettings (Load-Json (Join-Path $root 'ribbon-layout.vault') $null) } catch {}
 Initialize-PrivateBrowserTab $web
 Set-ActiveWebView $web
 $web.CoreWebView2.NavigateToString($script:homeHtml)
