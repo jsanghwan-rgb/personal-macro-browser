@@ -1,61 +1,808 @@
-$ErrorActionPreference='Stop'
+﻿$ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $root=Join-Path $env:LOCALAPPDATA 'PersonalMacroBrowser'
+trap {
+ $detail=$_.Exception.ToString()
+ try{[IO.Directory]::CreateDirectory($root)|Out-Null;[IO.File]::WriteAllText((Join-Path $root 'startup-error.log'),$detail,(New-Object Text.UTF8Encoding($false)))}catch{}
+ try{[void][Windows.Forms.MessageBox]::Show($detail,'개인 매크로 브라우저 오류')}catch{}
+ break
+}
 $folder=Join-Path $root 'App'
-$macroFile=Join-Path $root 'macros.json'
-$phraseFile=Join-Path $root 'phrases.json'
+$macroFile=Join-Path $root 'macros.vault'
+$phraseFile=Join-Path $root 'phrases.vault'
+$profileFile=Join-Path $root 'profile.vault'
+$settingsFile=Join-Path $root 'settings.json'
+$backupFolder=Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PersonalMacroBrowserBackups'
+if([IO.File]::Exists($settingsFile)){try{$savedSettings=Get-Content $settingsFile -Raw|ConvertFrom-Json;if($savedSettings.BackupFolder){$backupFolder=[string]$savedSettings.BackupFolder}}catch{}}
 $deps=Join-Path $folder 'WebView2'
+Add-Type -AssemblyName System.Security
 Add-Type -Path (Join-Path $deps 'Microsoft.Web.WebView2.Core.dll')
 Add-Type -Path (Join-Path $deps 'Microsoft.Web.WebView2.WinForms.dll')
-$macros=@();$phrases=@()
-if(Test-Path $macroFile){$v=Get-Content $macroFile -Raw -Encoding UTF8|ConvertFrom-Json;if($null-ne$v){$macros=@($v)}}
-if(Test-Path $phraseFile){$v=Get-Content $phraseFile -Raw -Encoding UTF8|ConvertFrom-Json;if($null-ne$v){$phrases=@($v)}}
-[Windows.Forms.Application]::EnableVisualStyles()
-function Save-Json($path,$value) {
- [IO.Directory]::CreateDirectory($root)|Out-Null
- $tmp=$path+'.'+[Guid]::NewGuid().ToString()+'.tmp'
- try {
-  [IO.File]::WriteAllText($tmp,(ConvertTo-Json -InputObject @($value) -Depth 5),(New-Object Text.UTF8Encoding($false)))
-  if([IO.File]::Exists($path)){[IO.File]::Replace($tmp,$path,$path+'.bak')}else{[IO.File]::Move($tmp,$path)}
- } finally {if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}}
-}
-function New-Button($text,$parent,$x,$y,$w,$h,$bg='#E7F0EB',$fg='#17483B') {
+$lockFile=Join-Path $root 'account.lock'
+function New-Button($text,$parent,$x,$y,$w,$h,$bg='#EAF0F5',$fg='#29465C') {
  $b=New-Object Windows.Forms.Button;$b.Text=$text;$b.SetBounds($x,$y,$w,$h);$b.FlatStyle='Flat';$b.FlatAppearance.BorderSize=0;$b.BackColor=$bg;$b.ForeColor=$fg;$b.Cursor='Hand';$parent.Controls.Add($b);return $b
 }
+function Get-Verifier([string]$password,[byte[]]$salt) {
+ $derive=New-Object Security.Cryptography.Rfc2898DeriveBytes($password,$salt,310000)
+ try {return $derive.GetBytes(32)} finally {$derive.Dispose()}
+}
+function Unlock-LocalApp {
+ $saved=$null
+ if(Test-Path $lockFile){$saved=Get-Content $lockFile -Raw|ConvertFrom-Json}
+ $dialog=New-Object Windows.Forms.Form
+ if($saved){$dialog.Text='로그인'}else{$dialog.Text='처음 설정'}
+ $dialog.ClientSize=New-Object Drawing.Size(390,250)
+ $dialog.StartPosition='CenterScreen'
+ $dialog.FormBorderStyle='FixedDialog'
+ $dialog.MaximizeBox=$false
+ $dialog.MinimizeBox=$false
+ $dialog.Font=New-Object Drawing.Font('Malgun Gothic',10)
+ $dialog.BackColor='#F0F5F1'
+ $title=New-Object Windows.Forms.Label
+ if($saved){$title.Text='브라우저 잠금 해제'}else{$title.Text='이 PC에서 사용할 잠금 설정'}
+ $title.Font=New-Object Drawing.Font('Malgun Gothic',14,[Drawing.FontStyle]::Bold)
+ $title.SetBounds(20,18,350,30);$dialog.Controls.Add($title)
+ $id=New-Object Windows.Forms.TextBox;$id.SetBounds(20,66,350,30);if($saved){$id.Text=[string]$saved.username}else{$id.Text='jsanghwan'};$dialog.Controls.Add($id)
+ $pw=New-Object Windows.Forms.TextBox;$pw.SetBounds(20,108,350,30);$pw.PasswordChar='●';$dialog.Controls.Add($pw)
+ if(-not $saved){$pw2=New-Object Windows.Forms.TextBox;$pw2.SetBounds(20,150,350,30);$pw2.PasswordChar='●';$dialog.Controls.Add($pw2)}
+ $status=New-Object Windows.Forms.Label;if($saved){$status.Text='아이디와 잠금 비밀번호를 입력하세요.'}else{$status.Text='잠금 비밀번호를 한 번 더 입력하세요.'};$status.ForeColor='#536C61';$status.SetBounds(20,185,350,24);$dialog.Controls.Add($status)
+ $submit=New-Button $(if($saved){'로그인'}else{'설정 저장'}) $dialog 260 211 110 32 '#186751' 'White'
+ $submit.Add_Click({
+   if($saved){
+    if($id.Text -cne $saved.username){$status.Text='아이디 또는 비밀번호를 확인하세요.';return}
+    $salt=[Convert]::FromBase64String($saved.salt)
+    $actual=Get-Verifier $pw.Text $salt
+    $expected=[Convert]::FromBase64String($saved.verifier)
+    $match=$actual.Length -eq $expected.Length
+    $difference=0
+    for($k=0;$k -lt $actual.Length;$k++){$difference=$difference -bor ($actual[$k] -bxor $expected[$k])}
+    $match=$match -and $difference -eq 0
+    [Array]::Clear($actual,0,$actual.Length)
+    if(-not $match){$pw.Clear();$status.Text='아이디 또는 비밀번호를 확인하세요.';return}
+   } else {
+    if($id.Text.Trim() -ne 'jsanghwan'){$status.Text='아이디는 jsanghwan으로 설정됩니다.';return}
+    if($pw.Text.Length -lt 8){$status.Text='비밀번호를 8자 이상 입력하세요.';return}
+    if($pw.Text -cne $pw2.Text){$status.Text='두 비밀번호가 일치하지 않습니다.';return}
+    $salt=New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($salt)
+    $verifier=Get-Verifier $pw.Text $salt
+    $record=@{username='jsanghwan';salt=[Convert]::ToBase64String($salt);verifier=[Convert]::ToBase64String($verifier);iterations=310000}|ConvertTo-Json
+    [IO.Directory]::CreateDirectory($root)|Out-Null
+    [IO.File]::WriteAllText($lockFile,$record,(New-Object Text.UTF8Encoding($false)))
+    [Array]::Clear($verifier,0,$verifier.Length)
+   }
+   $script:sessionPassword=$pw.Text
+   $pw.Clear()
+   if($pw2){$pw2.Clear()}
+   $dialog.DialogResult='OK'
+   $dialog.Close()
+ })
+ $dialog.AcceptButton=$submit
+ $dialog.Add_FormClosed({if($dialog.DialogResult -ne 'OK'){$script:loginCancelled=$true}})
+ $result=$dialog.ShowDialog()
+ $dialog.Dispose()
+ if($result -ne 'OK'){exit}
+}
+function Save-Json($path,$value) {
+ [IO.Directory]::CreateDirectory($root)|Out-Null
+ $plain=[Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($value) -Depth 5))
+ $entropy=[Text.Encoding]::UTF8.GetBytes('PersonalMacroBrowser-v2')
+ $protected=[Security.Cryptography.ProtectedData]::Protect($plain,$entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
+ $tmp=$path+'.'+[Guid]::NewGuid().ToString()+'.tmp'
+ try {
+  [IO.File]::WriteAllBytes($tmp,$protected)
+  if([IO.File]::Exists($path)){[IO.File]::Replace($tmp,$path,$path+'.bak')}else{[IO.File]::Move($tmp,$path)}
+ } finally {
+  [Array]::Clear($plain,0,$plain.Length)
+  [Array]::Clear($protected,0,$protected.Length)
+  if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}
+ }
+}
+function Expand-Records($records) {
+ foreach($record in $records){
+  if($record -is [Array]){Expand-Records $record}
+  elseif($null -ne $record){$record}
+ }
+}
+function Read-FavoriteRows($rows) {
+ foreach($row in $rows) {
+  if($null -eq $row){continue}
+  if($row -is [array]){Read-FavoriteRows $row;continue}
+  if($row.PSObject.Properties['value'] -and !$row.Urls){Read-FavoriteRows $row.value;continue}
+  $urls=@(foreach($entry in $row.Urls){
+    $uri=$null
+    if([uri]::TryCreate([string]$entry,[UriKind]::Absolute,[ref]$uri) -and $uri.Scheme -in @('https','http')){$uri.AbsoluteUri}
+  })
+  if(!$urls.Count){continue}
+  $label=([string]$row.Name).Trim()
+  if(!$label){$label=([uri]$urls[0]).Host}
+  [pscustomobject]@{Name=$label;Urls=$urls;Icon=$row.Icon}
+ }
+}
+function Load-Json($path,$legacyPath) {
+ if([IO.File]::Exists($path)){
+  $protected=[IO.File]::ReadAllBytes($path)
+  $entropy=[Text.Encoding]::UTF8.GetBytes('PersonalMacroBrowser-v2')
+  $plain=[Security.Cryptography.ProtectedData]::Unprotect($protected,$entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
+  try{$decoded=ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($plain));return ,@(Expand-Records $decoded)}finally{[Array]::Clear($plain,0,$plain.Length)}
+ }
+ if([IO.File]::Exists($legacyPath)){
+  $decoded=ConvertFrom-Json ([IO.File]::ReadAllText($legacyPath));$old=@(Expand-Records $decoded)
+  Save-Json $path $old
+  Remove-Item -LiteralPath $legacyPath -Force
+  return ,$old
+ }
+ return ,@()
+}
+
+Unlock-LocalApp
+$storedRows=Load-Json $macroFile (Join-Path $root 'macros.json')
+$macros=@(Read-FavoriteRows $storedRows)
+if($storedRows.Count -gt 0 -and $macros.Count -eq 0){
+ foreach($candidate in @('macros.json','macros.json.bak')){
+  $candidatePath=Join-Path $root $candidate
+  if(![IO.File]::Exists($candidatePath)){continue}
+  try{$raw=ConvertFrom-Json ([IO.File]::ReadAllText($candidatePath));$found=@(Read-FavoriteRows $raw)}catch{continue}
+  if($found.Count){
+   [IO.File]::Copy($macroFile,($macroFile+'.before-repair-'+[guid]::NewGuid()))
+   Save-Json $macroFile $found
+   $macros=$found
+   break
+  }
+ }
+}
+$phrases=Load-Json $phraseFile (Join-Path $root 'phrases.json')
+$personalInfo=@(Load-Json $profileFile (Join-Path $root 'profile.json'))|Select-Object -First 1
+if(-not $personalInfo){$personalInfo=[pscustomobject]@{Name='';Phone='';Email='';Address=''}}
+[Windows.Forms.Application]::EnableVisualStyles()
 $form=New-Object Windows.Forms.Form
 $form.Text='개인 매크로 브라우저'
 $form.ClientSize=New-Object Drawing.Size(1440,900)
 $form.MinimumSize=New-Object Drawing.Size(1000,650)
 $form.StartPosition='CenterScreen'
 $form.Font=New-Object Drawing.Font('Malgun Gothic',9)
-$form.BackColor='#F0F5F1'
-$top=New-Object Windows.Forms.Panel;$top.Dock='Top';$top.Height=54;$top.BackColor='#153E39';$form.Controls.Add($top)
-$title=New-Object Windows.Forms.Label;$title.Text='매크로 브라우저';$title.ForeColor='White';$title.Font=New-Object Drawing.Font('Malgun Gothic',12,[Drawing.FontStyle]::Bold);$title.SetBounds(14,13,143,28);$top.Controls.Add($title)
-$back=New-Button '‹' $top 160 9 36 34 '#28564F' 'White'
-$forward=New-Button '›' $top 200 9 36 34 '#28564F' 'White'
-$refresh=New-Button '↻' $top 240 9 36 34 '#28564F' 'White'
-$homeButton=New-Button '홈' $top 280 9 45 34 '#28564F' 'White'
-$address=New-Object Windows.Forms.TextBox;$address.SetBounds(335,11,850,31);$address.Anchor='Top,Left,Right';$address.Font=New-Object Drawing.Font('Malgun Gothic',10);$top.Controls.Add($address)
-$go=New-Button '이동' $top 1194 9 70 34 '#A8E6C9' '#10382E';$go.Anchor='Top,Right'
-$update=New-Button '업데이트' $top 1272 9 140 34 '#28564F' 'White';$update.Anchor='Top,Right'
-$split=New-Object Windows.Forms.SplitContainer;$split.Dock='Fill';$split.Orientation='Vertical';$split.SplitterDistance=300;$split.BackColor='#F0F5F1';$form.Controls.Add($split);$split.SendToBack()
-$split.Panel1.BackColor='#F0F5F1';$split.Panel2.BackColor='White'
-$side=New-Object Windows.Forms.Panel;$side.Dock='Fill';$side.AutoScroll=$true;$split.Panel1.Controls.Add($side)
-$heading=New-Object Windows.Forms.Label;$heading.Text='즐겨찾기';$heading.Font=New-Object Drawing.Font('Malgun Gothic',12,[Drawing.FontStyle]::Bold);$heading.SetBounds(14,13,150,28);$side.Controls.Add($heading)
-$addMacro=New-Button '+ 추가' $side 210 10 76 30 '#186751' 'White';$addMacro.Anchor='Top,Right'
-$favPanel=New-Object Windows.Forms.FlowLayoutPanel;$favPanel.SetBounds(10,48,280,215);$favPanel.Anchor='Top,Left,Right';$favPanel.FlowDirection='LeftToRight';$favPanel.WrapContents=$true;$favPanel.AutoScroll=$true;$side.Controls.Add($favPanel)
-$line=New-Object Windows.Forms.Label;$line.BorderStyle='Fixed3D';$line.SetBounds(14,270,270,2);$line.Anchor='Top,Left,Right';$side.Controls.Add($line)
-$phHeading=New-Object Windows.Forms.Label;$phHeading.Text='자동 입력 문구';$phHeading.Font=New-Object Drawing.Font('Malgun Gothic',12,[Drawing.FontStyle]::Bold);$phHeading.SetBounds(14,283,170,28);$side.Controls.Add($phHeading)
-$addPhrase=New-Button '+ 추가' $side 210 280 76 30 '#186751' 'White';$addPhrase.Anchor='Top,Right'
-$search=New-Object Windows.Forms.TextBox;$search.SetBounds(14,319,272,29);$search.Anchor='Top,Left,Right';$search.AccessibleName='문구 찾기';$side.Controls.Add($search)
-$phrasePanel=New-Object Windows.Forms.FlowLayoutPanel;$phrasePanel.SetBounds(10,355,280,410);$phrasePanel.Anchor='Top,Bottom,Left,Right';$phrasePanel.FlowDirection='TopDown';$phrasePanel.WrapContents=$false;$phrasePanel.AutoScroll=$true;$side.Controls.Add($phrasePanel)
-$hint=New-Object Windows.Forms.Label;$hint.Text='문구를 누르면 현재 웹 입력칸에 들어갑니다.\r\n우클릭하면 수정·삭제할 수 있습니다.';$hint.ForeColor='#557068';$hint.SetBounds(14,776,272,48);$hint.Anchor='Bottom,Left,Right';$side.Controls.Add($hint)
-$web=New-Object Microsoft.Web.WebView2.WinForms.WebView2;$web.Dock='Fill';$split.Panel2.Controls.Add($web)
-$profile=Join-Path $env:TEMP ('MacroBrowser-'+[Guid]::NewGuid().ToString('N'))
+$form.BackColor='#F3F6FA'
+$top=New-Object Windows.Forms.Panel;$top.Dock='Top';$top.Height=54;$top.BackColor='#182F43';$form.Controls.Add($top)
+$title=New-Object Windows.Forms.Label;$title.Text='매크로 브라우저';$title.ForeColor='White';$title.Font=New-Object Drawing.Font('Malgun Gothic',12,[Drawing.FontStyle]::Bold);$title.SetBounds(14,13,128,28);$top.Controls.Add($title)
+$back=New-Button ([string][char]0xE72B) $top 150 9 36 34 '#29465C' 'White'
+$forward=New-Button ([string][char]0xE72A) $top 190 9 36 34 '#29465C' 'White'
+$refresh=New-Button ([string][char]0xE72C) $top 230 9 36 34 '#29465C' 'White'
+$homeButton=New-Button ([string][char]0xE80F) $top 270 9 36 34 '#29465C' 'White'
+$iconFont=New-Object Drawing.Font('Segoe MDL2 Assets',12)
+foreach($button in @($back,$forward,$refresh,$homeButton)){$button.Font=$iconFont;$button.TextAlign='MiddleCenter'}
+$tooltips=New-Object Windows.Forms.ToolTip
+$tooltips.AutoPopDelay=5000;$tooltips.InitialDelay=500;$tooltips.ReshowDelay=100
+$back.AccessibleName='뒤로';$forward.AccessibleName='앞으로';$refresh.AccessibleName='새로고침';$homeButton.AccessibleName='홈'
+$tooltips.SetToolTip($back,'뒤로');$tooltips.SetToolTip($forward,'앞으로');$tooltips.SetToolTip($refresh,'새로고침');$tooltips.SetToolTip($homeButton,'홈')
+$address=New-Object Windows.Forms.TextBox;$address.SetBounds(315,11,955,31);$address.Anchor='Top,Left,Right';$address.Font=New-Object Drawing.Font('Malgun Gothic',10);$address.AccessibleName='웹 주소';$top.Controls.Add($address)
+$go=New-Button ([string][char]0xE8FB) $top 1278 9 42 34 '#57C59A' '#123D35';$go.Anchor='Top,Right';$go.Font=$iconFont;$go.AccessibleName='주소 이동';$tooltips.SetToolTip($go,'주소로 이동')
+$lockButton=New-Button ([string][char]0xE72E) $top 1328 9 42 34 '#29465C' 'White';$lockButton.Anchor='Top,Right';$lockButton.Font=$iconFont;$lockButton.AccessibleName='잠금';$tooltips.SetToolTip($lockButton,'잠금 화면')
+$update=New-Button ([string][char]0xE777) $top 1378 9 42 34 '#29465C' 'White';$update.Anchor='Top,Right';$update.Font=$iconFont;$update.AccessibleName='최신 버전 확인';$tooltips.SetToolTip($update,'최신 버전 확인')
+$compactFont = $form.Font
+$compactIconFont = New-Object Drawing.Font('Segoe MDL2 Assets', 10)
+$ribbonTextFlags = [Windows.Forms.TextFormatFlags]'NoPrefix,SingleLine,VerticalCenter,PreserveGraphicsClipping'
+
+function New-RibbonIcon($label, [int]$glyph, $parent, [int]$x, [int]$y, $bg='#EAF0F5', $fg='#29465C') {
+ $button = New-Button ([string][char]$glyph) $parent $x $y 28 24 $bg $fg
+ $button.Font = $compactIconFont
+ $button.AccessibleName = $label
+ $tooltips.SetToolTip($button, $label)
+ return $button
+}
+
+function Update-RibbonScroll($state, [int]$step = 0) {
+ $limit = [Math]::Max(0, $state.Items.Width - $state.View.ClientSize.Width)
+ $offset = [Math]::Max(0, [Math]::Min($limit, -$state.Items.Left + $step))
+ $state.Items.Left = -$offset
+ $state.Previous.Visible = $limit -gt 0
+ $state.Next.Visible = $limit -gt 0
+ $state.Previous.Enabled = $offset -gt 0
+ $state.Next.Enabled = $offset -lt $limit
+}
+
+function New-RibbonList($parent, [int]$x, [int]$y, $label) {
+ $row = New-Object Windows.Forms.Panel
+ $row.SetBounds($x, $y, ($parent.ClientSize.Width - $x - 10), 29)
+ $parent.Controls.Add($row)
+ $row.Anchor = 'Top,Left,Right'
+
+ $view = New-Object Windows.Forms.Panel
+ $view.SetBounds(0, 0, ($row.Width - 60), 28)
+ $row.Controls.Add($view)
+ $view.Anchor = 'Top,Left,Right'
+
+ $items = New-Object Windows.Forms.FlowLayoutPanel
+ $items.SetBounds(0, 0, 1, 28)
+ $items.WrapContents = $false
+ $items.FlowDirection = 'LeftToRight'
+ $view.Controls.Add($items)
+
+ $previous = New-RibbonIcon "$label 왼쪽으로" 0xE76B $row ($row.Width - 57) 1
+ $next = New-RibbonIcon "$label 오른쪽으로" 0xE76C $row ($row.Width - 28) 1
+ $previous.Anchor = 'Top,Right'
+ $next.Anchor = 'Top,Right'
+ $state = [pscustomobject]@{ Items=$items; View=$view; Previous=$previous; Next=$next }
+ $previous.Tag = $state
+ $next.Tag = $state
+ $view.Tag = $state
+ $items.Tag = $state
+ $previous.Add_Click({ param($sender,$eventArgs) Update-RibbonScroll $sender.Tag (-180) })
+ $next.Add_Click({ param($sender,$eventArgs) Update-RibbonScroll $sender.Tag 180 })
+ $view.Add_SizeChanged({ param($sender,$eventArgs) Update-RibbonScroll $sender.Tag })
+ Update-RibbonScroll $state
+ return $items
+}
+
+function New-RibbonItem([string]$name, [int]$glyph, $parent) {
+ $measureBounds = [Drawing.Size]::new(32767, 32767)
+ $nameWidth = [Windows.Forms.TextRenderer]::MeasureText($name, $compactFont, $measureBounds, $ribbonTextFlags).Width
+ $width = [Math]::Max(48, [Math]::Min(156, $nameWidth + 29))
+ $button = New-Button '' $parent 0 0 $width 26 'White' '#29465C'
+ $button.Margin = New-Object Windows.Forms.Padding(0,1,4,1)
+ $button.Font = $compactFont
+ $button.FlatAppearance.BorderSize = 1
+ $button.FlatAppearance.BorderColor = '#DCE5EC'
+ $button.AccessibleName = $name
+ $button.Name = [string][char]$glyph
+ $tooltips.SetToolTip($button, $name)
+ # Draw the icon and the name separately so the Windows button renderer
+ # cannot hide a Korean caption when the fallback font needs more space.
+ $button.Add_Paint({
+  param($sender, $eventArgs)
+  $iconBounds = [Drawing.Rectangle]::new(5, 1, 16, ($sender.Height - 2))
+  $nameBounds = [Drawing.Rectangle]::new(23, 1, ($sender.Width - 29), ($sender.Height - 2))
+  [Windows.Forms.TextRenderer]::DrawText($eventArgs.Graphics, $sender.Name,
+   $compactIconFont, $iconBounds, $sender.ForeColor, ($ribbonTextFlags -bor [Windows.Forms.TextFormatFlags]::HorizontalCenter))
+  [Windows.Forms.TextRenderer]::DrawText($eventArgs.Graphics, $sender.AccessibleName,
+   $sender.Font, $nameBounds, $sender.ForeColor, ($ribbonTextFlags -bor [Windows.Forms.TextFormatFlags]::EndEllipsis))
+ })
+ return $button
+}
+
+function Finish-RibbonList($items) {
+ $width = 0
+ foreach ($button in $items.Controls) { $width += $button.Width + $button.Margin.Horizontal }
+ $items.Left = 0
+ $items.Width = [Math]::Max(1, $width)
+ Update-RibbonScroll $items.Tag
+}
+
+function Get-WorkFormDirectory($workForm) {
+ $documents = [Environment]::GetFolderPath('MyDocuments')
+ if (!$documents) { $documents = $root }
+ $workRoot = Join-Path $documents '개인 매크로 브라우저 업무 양식'
+ return Join-Path $workRoot $workForm.Label
+}
+
+function Get-LunarHolidayDate($calendar, [int]$year, [int]$month, [int]$day) {
+ $leapMonth = $calendar.GetLeapMonth($year)
+ if ($leapMonth -gt 0 -and $leapMonth -le $month) { $month++ }
+ return $calendar.ToDateTime($year, $month, $day, 0, 0, 0, 0).Date
+}
+
+function Get-KoreanWorkHolidays([int]$year) {
+ $dates = [Collections.Generic.HashSet[datetime]]::new()
+ $culture = [Globalization.CultureInfo]::InvariantCulture
+ # Published dates take priority over calculated holidays, including the 2026 election.
+ $published = @{
+  2026 = '01-01 02-16 02-17 02-18 03-01 03-02 05-01 05-05 05-24 05-25 06-03 06-06 07-17 08-15 08-17 09-24 09-25 09-26 10-03 10-05 10-09 12-25'
+  2027 = '01-01 02-06 02-07 02-08 02-09 03-01 05-01 05-03 05-05 05-13 06-06 07-17 07-19 08-15 08-16 09-14 09-15 09-16 10-03 10-04 10-09 10-11 12-25 12-27'
+ }
+ if ($published.ContainsKey($year)) {
+  foreach ($day in ($published[$year] -split ' ')) {
+   [void]$dates.Add([datetime]::ParseExact("$year-$day", 'yyyy-MM-dd', $culture))
+  }
+  return ,$dates
+ }
+
+ $calendar = [Globalization.KoreanLunisolarCalendar]::new()
+ $seollal = Get-LunarHolidayDate $calendar $year 1 1
+ $buddha = Get-LunarHolidayDate $calendar $year 4 8
+ $chuseok = Get-LunarHolidayDate $calendar $year 8 15
+ $weekendSubstitutes = @(foreach ($day in @('03-01','05-01','05-05','07-17','08-15','10-03','10-09','12-25')) {
+  [datetime]::ParseExact("$year-$day", 'yyyy-MM-dd', $culture)
+ })
+ $weekendSubstitutes += $buddha
+ $lunarBreaks = @($seollal.AddDays(-1), $seollal, $seollal.AddDays(1),
+                  $chuseok.AddDays(-1), $chuseok, $chuseok.AddDays(1))
+ $fixed = @([datetime]::new($year, 1, 1), [datetime]::new($year, 6, 6))
+ $counts = @{}
+ foreach ($day in ($weekendSubstitutes + $lunarBreaks + $fixed)) {
+  [void]$dates.Add($day)
+  $counts[$day] = 1 + [int]$counts[$day]
+ }
+ if ($year -eq 2028) { [void]$dates.Add([datetime]::new(2028, 4, 12)) }
+ $triggerDates = @(foreach ($day in $weekendSubstitutes) {
+  if ($day.DayOfWeek -in @('Saturday','Sunday') -or $counts[$day] -gt 1) { $day }
+ })
+ $triggerDates += @(foreach ($day in $lunarBreaks) {
+  if ($day.DayOfWeek -eq 'Sunday' -or ($day.DayOfWeek -ne 'Saturday' -and $counts[$day] -gt 1)) { $day }
+ })
+ foreach ($trigger in ($triggerDates | Sort-Object)) {
+  $candidate = $trigger.AddDays(1)
+  while ($candidate.DayOfWeek -in @('Saturday','Sunday') -or $dates.Contains($candidate)) {
+   $candidate = $candidate.AddDays(1)
+  }
+  [void]$dates.Add($candidate)
+ }
+ return ,$dates
+}
+
+function Get-NextKoreanWorkday([datetime]$date, [hashtable]$holidayYears) {
+ $candidate = $date.Date
+ do {
+  $candidate = $candidate.AddDays(1)
+  if (!$holidayYears.ContainsKey($candidate.Year)) {
+   $holidayYears[$candidate.Year] = Get-KoreanWorkHolidays $candidate.Year
+  }
+ } while ($candidate.DayOfWeek -in @('Saturday','Sunday') -or $holidayYears[$candidate.Year].Contains($candidate))
+ return $candidate
+}
+
+function Open-DatedWorkForm([string]$path, [string]$key, [datetime]$reportDate, [datetime]$planDate) {
+ $pathToken = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($path))
+ $dateToken = $reportDate.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+ $planToken = $planDate.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+ $worker = @'
+$ErrorActionPreference = 'Stop'
+$path = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('WORKFORM_PATH_TOKEN'))
+$key = 'WORKFORM_KEY_TOKEN'
+$date = [datetime]::ParseExact('WORKFORM_DATE_TOKEN', 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+$planDate = [datetime]::ParseExact('WORKFORM_PLAN_TOKEN', 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+$locale = [Globalization.CultureInfo]::GetCultureInfo('ko-KR')
+$changes = New-Object 'System.Collections.Generic.List[object]'
+$linkedDates = New-Object 'System.Collections.Generic.List[object]'
+
+function Add-DateChange($cell, [string]$text, [switch]$ForceText) {
+ if ($cell.HasFormula) { throw '날짜 칸에 기존 수식이 있어 값을 덮어쓸 수 없습니다.' }
+ if ([string]$cell.Value2 -cne $text) {
+  $changes.Add([pscustomobject]@{ Cell=$cell; Text=$text; ForceText=$ForceText.IsPresent })
+ }
+}
+
+function Get-ReportWeather([datetime]$reportDay) {
+ # Onsan-eup, Ulju-gun (KMA station 954). CIVIL forecast times are UTC.
+ $url = 'https://www.7timer.info/bin/api.pl?lon=129.360&lat=35.431&product=civil&output=json'
+ $conditions = [ordered]@{
+  tsrain='뇌우'; ts='뇌우'; rainsnow='비 또는 눈'; snow='눈'; lightsnow='눈'
+  rain='비'; lightrain='비'; oshower='소나기'; ishower='소나기'; windy='강풍'
+  humid='안개'; cloudy='흐림'; mcloudy='구름 많음'; pcloudy='구름 조금'; clear='맑음'
+ }
+ try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  $forecast = Invoke-RestMethod -Uri $url -TimeoutSec 5 -ErrorAction Stop
+  $culture = [Globalization.CultureInfo]::InvariantCulture
+  $styles = [Globalization.DateTimeStyles]'AssumeUniversal,AdjustToUniversal'
+  $start = [datetime]::ParseExact([string]$forecast.init, 'yyyyMMddHH', $culture, $styles)
+  if ($start -lt [datetime]::UtcNow.AddDays(-2)) { return $null }
+  $korea = [TimeZoneInfo]::FindSystemTimeZoneById('Korea Standard Time')
+  $found = @{}
+  foreach ($point in $forecast.dataseries) {
+   $hours = 0
+   if (![int]::TryParse([string]$point.timepoint, [ref]$hours) -or $hours -lt 0 -or $hours -gt 192) { continue }
+   $local = [TimeZoneInfo]::ConvertTimeFromUtc($start.AddHours($hours), $korea)
+   if ($local.Date -eq $reportDay.Date) {
+    $condition = [string]$point.weather -replace '(day|night)$', ''
+    if ($conditions.Contains($condition)) { $found[$condition] = $true }
+   }
+  }
+  foreach ($condition in $conditions.Keys) {
+   if ($found.ContainsKey($condition)) { return $conditions[$condition] }
+  }
+ } catch { return $null }
+ return $null
+}
+
+function Update-ReportDates($sheet) {
+ $header = $sheet.Range('A4')
+ $headerText = [string]$header.Value2
+ $datePrefix = [regex]'^\s*\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일(?:\s*[월화수목금토일]요일)?'
+ $shortDate = [regex]'\d{1,2}\s*월\s*\d{1,2}\s*일'
+ $todaySection = $sheet.Range('B6')
+ $nextSection = $sheet.Range('H6')
+ if (!$datePrefix.IsMatch($headerText) -or !$shortDate.IsMatch([string]$todaySection.Value2) -or
+     !$shortDate.IsMatch([string]$nextSection.Value2)) { throw '일보 양식의 날짜 칸을 찾을 수 없습니다.' }
+ $updatedHeader = $datePrefix.Replace($headerText, $date.ToString('yyyy년 MM월 dd일 dddd', $locale), 1)
+ $weatherField = [regex]'(날씨\s*:[ \t]*)[^\r\n]*'
+ $weather = Get-ReportWeather $date
+ if ($weather) { $weather += '(예보)' }
+ elseif ($updatedHeader -cne $headerText -or !$weatherField.IsMatch($updatedHeader)) { $weather = '확인 필요' }
+ if ($weather) {
+  if ($weatherField.IsMatch($updatedHeader)) {
+   $updatedHeader = $weatherField.Replace($updatedHeader, '${1}'+$weather, 1)
+  } else {
+   $updatedHeader += '  날씨: '+$weather
+  }
+ }
+ Add-DateChange $header $updatedHeader
+ Add-DateChange $todaySection ($shortDate.Replace([string]$todaySection.Value2, $date.ToString('MM월 dd일', $locale), 1))
+ Add-DateChange $nextSection ($shortDate.Replace([string]$nextSection.Value2, $planDate.ToString('MM월 dd일', $locale), 1))
+}
+
+function Update-JsaDates($book) {
+ $dotDate = $date.ToString('yyyy.MM.dd', $locale)
+ $listDate = $date.ToString('yyyy년     MM월     dd일', $locale)
+ $master = $book.Worksheets.Item('일반JSA')
+ if (([string]$master.Range('T4').Value2 -replace '\s+', '') -ne 'D-JSA일자') {
+  throw '일반JSA 양식의 D-JSA 일자 칸을 찾을 수 없습니다.'
+ }
+ Add-DateChange ($master.Range('Z4')) $dotDate -ForceText
+ foreach ($sheet in $book.Worksheets) {
+  if ($sheet.Name -ne $master.Name -and ([string]$sheet.Range('T4').Value2 -replace '\s+', '') -eq 'D-JSA일자') {
+   $dateCell = $sheet.Range('Z4')
+   if ($dateCell.HasFormula) {
+    if ([string]$dateCell.Value2 -cne $dotDate) { $linkedDates.Add($dateCell) }
+   } else {
+    Add-DateChange $dateCell $dotDate -ForceText
+   }
+  }
+  foreach ($row in @(63, 85)) {
+   if (([string]$sheet.Range("T$row").Value2 -replace '\s+', '') -eq '작업일자') {
+    Add-DateChange ($sheet.Range("AA$row")) $listDate
+   }
+  }
+ }
+}
+
+$excel = $null
+$opened = $null
+$created = $false
+try {
+ try { $excel = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application') } catch {}
+ if ($excel -and !$excel.Visible) {
+  [void][Runtime.InteropServices.Marshal]::ReleaseComObject($excel)
+  $excel = $null
+ }
+ if (!$excel) {
+  $excel = New-Object -ComObject Excel.Application
+  $created = $true
+ }
+ $excel.Visible = $true
+ foreach ($book in $excel.Workbooks) {
+  if ($book.FullName -ieq $path) { $opened = $book; break }
+ }
+ $wasOpen = $null -ne $opened
+ if (!$wasOpen) { $opened = $excel.Workbooks.Open($path, 0, $false) }
+ if ($opened.ReadOnly) { throw '읽기 전용으로 열렸습니다. 다른 창에서 같은 파일을 닫은 후 다시 눌러 주세요.' }
+
+ # Save the date for a clean workbook without saving a user's pending edits.
+ $canSave = !$wasOpen -or $opened.Saved
+ switch ($key) {
+  'unit-price'   { Update-ReportDates ($opened.Worksheets.Item('단가')) }
+  'construction' { Update-ReportDates ($opened.Worksheets.Item('공사')) }
+  'jsa'          { Update-JsaDates $opened }
+  default        { throw '지원하지 않는 업무 양식입니다.' }
+ }
+ foreach ($change in $changes) {
+  if ($change.ForceText) { $change.Cell.Value2 = "'"+$change.Text }
+  else { $change.Cell.Value2 = $change.Text }
+ }
+ foreach ($cell in $linkedDates) { [void]$cell.Calculate() }
+ if ($canSave -and ($changes.Count -or $linkedDates.Count)) { $opened.Save() }
+ $opened.Activate()
+} catch {
+ if ($created -and $null -ne $excel -and $null -eq $opened) {
+  try { $excel.Quit() } catch {}
+ }
+ Add-Type -AssemblyName System.Windows.Forms
+ [void][Windows.Forms.MessageBox]::Show(
+  '업무 양식을 열거나 날짜를 변경하지 못했습니다.'+[Environment]::NewLine+$_.Exception.Message+[Environment]::NewLine+$path,
+  '업무 양식 열기')
+}
+'@
+ $worker = $worker.Replace('WORKFORM_PATH_TOKEN', $pathToken).Replace('WORKFORM_KEY_TOKEN', $key).Replace('WORKFORM_DATE_TOKEN', $dateToken)
+ $worker = $worker.Replace('WORKFORM_PLAN_TOKEN', $planToken)
+ $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($worker))
+ Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -ErrorAction Stop `
+  -ArgumentList @('-NoProfile', '-STA', '-EncodedCommand', $encoded)
+}
+
+function Open-WorkForm($workForm, [switch]$NewCopy, [switch]$OpenFolder) {
+ try {
+  $directory = Get-WorkFormDirectory $workForm
+  [void][IO.Directory]::CreateDirectory($directory)
+  if ($OpenFolder) {
+   Start-Process -FilePath $directory -ErrorAction Stop
+   return
+  }
+  $korea = [TimeZoneInfo]::FindSystemTimeZoneById('Korea Standard Time')
+  $today = [TimeZoneInfo]::ConvertTimeFromUtc([datetime]::UtcNow, $korea).Date
+  $holidayYears = @{}
+  $reportDate = Get-NextKoreanWorkday $today $holidayYears
+  $planDate = Get-NextKoreanWorkday $reportDate $holidayYears
+  $dayKey = $reportDate.ToString('yyyy-MM-dd')
+  $prefix = $workForm.Title+'-'+$dayKey+'-'
+  $document = $null
+  if (!$NewCopy) {
+   $document = Get-ChildItem -LiteralPath $directory -File -Filter ($prefix+'*.xlsx') |
+    Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+  }
+  if ($document) {
+   $path = $document.FullName
+  } else {
+   $template = Join-Path (Join-Path $folder 'Templates') ($workForm.Key+'.xlsx')
+   if (!$NewCopy) {
+    $previous = Get-ChildItem -LiteralPath $directory -File -Filter ($workForm.Title+'-*.xlsx') |
+     Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+    if ($previous) { $template = $previous.FullName }
+   }
+   if (![IO.File]::Exists($template)) { throw '양식 파일이 없습니다. 설치 파일을 다시 실행해 주세요.' }
+   $stamp = Get-Date -Format 'HHmmss-fff'
+   $serial = [Guid]::NewGuid().ToString('N').Substring(0,6)
+   $path = Join-Path $directory ($prefix+$stamp+'-'+$serial+'.xlsx')
+   [IO.File]::Copy($template, $path, $false)
+  }
+  Open-DatedWorkForm $path $workForm.Key $reportDate $planDate
+ } catch {
+  [void][Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, $workForm.Title)
+ }
+}
+
+$ribbon = New-Object Windows.Forms.Panel
+$ribbon.Dock = 'Top'
+$ribbon.Height = 62
+$ribbon.BackColor = '#F7F9FC'
+$form.Controls.Add($ribbon)
+
+$heading = New-Object Windows.Forms.Label
+$heading.Text = '즐겨찾기'
+$heading.SetBounds(12, 7, 66, 18)
+$ribbon.Controls.Add($heading)
+$addMacro = New-RibbonIcon '즐겨찾기 추가' 0xE710 $ribbon 82 4 '#E4F2EC' '#16735D'
+$favPanel = New-RibbonList $ribbon 118 3 '즐겨찾기'
+
+$toolHeading = New-Object Windows.Forms.Label
+$toolHeading.Text = '도구'
+$toolHeading.SetBounds(12, 36, 66, 18)
+$ribbon.Controls.Add($toolHeading)
+$profileButton = New-RibbonIcon '내 정보 설정' 0xE77B $ribbon 82 33
+$fillButton = New-RibbonIcon '자동완성' 0xE8D1 $ribbon 114 33 '#DCEFE7' '#17634F'
+$exportButton = New-RibbonIcon '암호화 백업 내보내기' 0xE74E $ribbon 146 33
+$importButton = New-RibbonIcon '암호화 백업 가져오기' 0xE8E5 $ribbon 178 33
+$pathButton = New-RibbonIcon '저장 경로 확인 또는 변경' 0xE8B7 $ribbon 210 33
+$paletteButton = New-RibbonIcon '자동 입력 팔레트' 0xE70F $ribbon 242 33 '#DCEFE7' '#17634F'
+$paletteButton.Add_Click({Toggle-PhrasePalette})
+$profileButton.Add_Click({Edit-Profile})
+$fillButton.Add_Click({Fill-Profile})
+$exportButton.Add_Click({Export-Backup})
+$importButton.Add_Click({Import-Backup})
+$pathButton.Add_Click({Show-StorageSettings})
+
+$workForms = @(
+ [pscustomobject]@{ Label='단가'; Title='단가작업일보'; Key='unit-price'; Glyph=0xE9F9 },
+ [pscustomobject]@{ Label='공사'; Title='공사일보'; Key='construction'; Glyph=0xE8A5 },
+ [pscustomobject]@{ Label='JSA'; Title='JSA'; Key='jsa'; Glyph=0xE9D9 }
+)
+$workButtonX = 286
+$gptHelper = Join-Path $folder 'JsaPhoto.ps1'
+if ([IO.File]::Exists($gptHelper)) { . $gptHelper }
+foreach ($workForm in $workForms) {
+ $button = New-RibbonItem $workForm.Label $workForm.Glyph $ribbon
+ $button.SetBounds($workButtonX, 32, 64, 26)
+ $button.BackColor = '#E9F4EE'
+ $button.Tag = $workForm
+ $button.AccessibleDescription = $workForm.Title+' 열기'
+ $workTip = $workForm.Title+' 열기 · 우클릭으로 새 사본 만들기'
+ if ($workForm.Key -ne 'jsa') { $workTip += [Environment]::NewLine+'날씨: 온산읍 예보 (7Timer! / NOAA GFS)' }
+ $tooltips.SetToolTip($button, $workTip)
+ $button.Add_Click({ param($sender,$eventArgs) Open-WorkForm $sender.Tag })
+
+ $menu = New-Object Windows.Forms.ContextMenuStrip
+ $copyItem = $menu.Items.Add('새 작업용 사본 열기')
+ $copyItem.Tag = $workForm
+ $copyItem.Add_Click({ param($sender,$eventArgs) Open-WorkForm $sender.Tag -NewCopy })
+ $folderItem = $menu.Items.Add('저장 폴더 열기')
+ $folderItem.Tag = $workForm
+ $folderItem.Add_Click({ param($sender,$eventArgs) Open-WorkForm $sender.Tag -OpenFolder })
+ $button.ContextMenuStrip = $menu
+ if ($workForm.Key -eq 'jsa' -and (Get-Command Open-JsaChat -ErrorAction SilentlyContinue)) {
+  $gptButton = New-RibbonItem 'GPT' 0xE8BD $ribbon
+  $gptButton.SetBounds(($workButtonX+68),32,68,26)
+  $gptButton.BackColor = '#DCEFE7'
+  $gptButton.AccessibleDescription = '연결한 ChatGPT 대화 열기'
+  $gptButton.Add_Click({ Open-JsaChat })
+  $tooltips.SetToolTip($gptButton, 'JSA를 작성하는 ChatGPT 대화 열기')
+  $gptItem = $menu.Items.Add('JSA ChatGPT 대화 열기')
+  $gptItem.Add_Click({ Open-JsaChat })
+  $gptMenu = New-Object Windows.Forms.ContextMenuStrip
+  $linkItem = $gptMenu.Items.Add('연결할 대화 변경')
+  $linkItem.Add_Click({ Open-JsaChat -ChooseConversation })
+  $gptButton.ContextMenuStrip = $gptMenu
+ }
+ $workButtonX += 68
+}
+
+$palette = New-Object Windows.Forms.Form
+$palette.Text = '자동 입력 팔레트'
+$palette.FormBorderStyle = 'SizableToolWindow'
+$palette.ShowInTaskbar = $false
+$palette.StartPosition = 'Manual'
+$palette.ClientSize = [Drawing.Size]::new(348, 306)
+$palette.MinimumSize = [Drawing.Size]::new(290, 210)
+$palette.Font = $form.Font
+$palette.BackColor = '#F7F9FC'
+$palette.KeyPreview = $true
+$script:phraseTarget = $null
+$script:paletteHotkey = $null
+$palette.Add_KeyDown({
+ param($sender, $eventArgs)
+ if ($eventArgs.KeyCode -eq 'Escape') {
+  $sender.Hide()
+  $eventArgs.SuppressKeyPress = $true
+ }
+})
+$palette.Add_FormClosing({
+ param($sender, $eventArgs)
+ if ($eventArgs.CloseReason -eq 'UserClosing') {
+  $eventArgs.Cancel = $true
+  $sender.Hide()
+ }
+})
+
+$searchLabel = New-Object Windows.Forms.Label
+$searchLabel.Text = '검색'
+$searchLabel.SetBounds(12, 16, 35, 20)
+$palette.Controls.Add($searchLabel)
+$search = New-Object Windows.Forms.TextBox
+$search.SetBounds(48, 12, 208, 25)
+$search.Anchor = 'Top,Left,Right'
+$search.AccessibleName = '자동 입력 문구 찾기'
+$palette.Controls.Add($search)
+$addPhrase = New-Button '+ 추가' $palette 266 10 70 28 '#DCEFE7' '#17634F'
+$addPhrase.Anchor = 'Top,Right'
+
+$phraseList = New-Object Windows.Forms.ListBox
+$phraseList.SetBounds(12, 48, 324, 224)
+$phraseList.Anchor = 'Top,Bottom,Left,Right'
+$phraseList.IntegralHeight = $false
+$phraseList.HorizontalScrollbar = $true
+$phraseList.AccessibleName = '저장한 자동 입력 문구'
+$palette.Controls.Add($phraseList)
+$phraseHint = New-Object Windows.Forms.Label
+$phraseHint.Text = '클릭해 입력 · 우클릭으로 수정 또는 삭제'
+$phraseHint.SetBounds(12, 281, 324, 20)
+$phraseHint.Anchor = 'Bottom,Left,Right'
+$palette.Controls.Add($phraseHint)
+
+$foldBar = New-Object Windows.Forms.Panel
+$foldBar.Dock = 'Top'
+$foldBar.Height = 24
+$foldBar.BackColor = '#edf2f6'
+$form.Controls.Add($foldBar)
+$foldButton = New-Button '⌃  리본 숨기기' $foldBar 0 1 116 22 '#edf2f6' '#29465C'
+$foldButton.Left = [int](($foldBar.ClientSize.Width - $foldButton.Width) / 2)
+$foldButton.Anchor = 'Top'
+$foldButton.AccessibleName = '리본 숨기기'
+$foldButton.Add_Click({
+ $ribbon.Visible = -not $ribbon.Visible
+ if ($ribbon.Visible) {
+  $foldButton.Text = '⌃  리본 숨기기'
+  $foldButton.AccessibleName = '리본 숨기기'
+ } else {
+  $palette.Hide()
+  $foldButton.Text = '⌄  리본 펼치기'
+  $foldButton.AccessibleName = '리본 펼치기'
+ }
+})
+
+$web = New-Object Microsoft.Web.WebView2.WinForms.WebView2
+$web.Dock = 'Fill'
+$form.Controls.Add($web)
+# Docking is applied from the back to the front of the control collection.
+$form.Controls.SetChildIndex($web, 0)
+$form.Controls.SetChildIndex($foldBar, 1)
+$form.Controls.SetChildIndex($top, 2)
+$form.Controls.SetChildIndex($ribbon, 3)
+$webProfilePath=Join-Path $env:TEMP ('MacroBrowser-'+[Guid]::NewGuid().ToString('N'))
+$script:activeWeb = $web
+$script:gptWeb = $null
+$script:gptInitializing = $false
+$script:gptPendingUrl = ''
 $script:homeHtml=''
 function Convert-Url([string]$s){$s=$s.Trim();if($s -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://'){$s='https://'+$s};$u=$null;if(-not[Uri]::TryCreate($s,[UriKind]::Absolute,[ref]$u)-or$u.Scheme -notin @('https','http')){throw '웹 주소를 확인하세요.'};return $u.AbsoluteUri}
-function Navigate($url){try{$web.CoreWebView2.Navigate((Convert-Url $url))}catch{[void][Windows.Forms.MessageBox]::Show($_.Exception.Message,'주소 확인')}}
+
+function Set-ActiveWebView($view) {
+ if ($script:activeWeb -ne $view) {
+  $script:activeWeb.Hide()
+  $script:activeWeb = $view
+  $view.Show()
+ }
+ if ($view.Source) { $address.Text = $view.Source.AbsoluteUri }
+}
+
+function Navigate-PrivatePage([string]$url) {
+ $script:gptPendingUrl = ''
+ Set-ActiveWebView $web
+ $web.CoreWebView2.Navigate($url)
+}
+
+function Test-GptProfilePage([string]$url) {
+ $uri = $null
+ if (![Uri]::TryCreate($url,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -ne 'https' -or $uri.UserInfo -or !$uri.IsDefaultPort) { return $false }
+ return ($uri.Host -in @(
+  'chatgpt.com','chat.openai.com','auth.openai.com','auth0.openai.com','login.openai.com',
+  'accounts.google.com','login.microsoftonline.com','login.live.com','account.live.com','appleid.apple.com'
+ ) -or $uri.Host.EndsWith('.oaiusercontent.com',[StringComparison]::OrdinalIgnoreCase))
+}
+
+function Open-GptPage([string]$url) {
+ if ($script:gptWeb -and $script:gptWeb.CoreWebView2) {
+  Set-ActiveWebView $script:gptWeb
+  if (!$script:gptWeb.Source -or $script:gptWeb.Source.AbsoluteUri -ne $url) {
+   $script:gptWeb.CoreWebView2.Navigate($url)
+  }
+  return
+ }
+ $script:gptPendingUrl = $url
+ if ($script:gptInitializing) { return }
+ if ($script:gptWeb) { $script:gptWeb.Dispose() }
+ $view = New-Object Microsoft.Web.WebView2.WinForms.WebView2
+ $script:gptWeb = $view
+ $view.Dock = 'Fill'
+ $view.Hide()
+ $properties = [Microsoft.Web.WebView2.WinForms.CoreWebView2CreationProperties]::new()
+ $properties.UserDataFolder = Join-Path $root 'ChatGPTWebView'
+ $properties.Language = 'ko-KR'
+ $properties.IsInPrivateModeEnabled = $false
+ $view.CreationProperties = $properties
+ $form.Controls.Add($view)
+ $form.Controls.SetChildIndex($view,0)
+ $view.add_NavigationCompleted({
+  if ($script:activeWeb -eq $script:gptWeb -and $script:gptWeb.Source) {
+   $address.Text = $script:gptWeb.Source.AbsoluteUri
+  }
+ })
+ $view.add_CoreWebView2InitializationCompleted({
+  param($sender,$eventArgs)
+  $script:gptInitializing = $false
+  $target = $script:gptPendingUrl
+  $script:gptPendingUrl = ''
+  if (!$eventArgs.IsSuccess -or !$sender.CoreWebView2) {
+   if ($target) { [void][Windows.Forms.MessageBox]::Show($form,'ChatGPT 화면을 초기화할 수 없습니다. GPT 버튼으로 다시 시도하세요.','GPT 대화 열기') }
+   return
+  }
+  $core = $sender.CoreWebView2
+  $core.Settings.IsPasswordAutosaveEnabled = $false
+  $core.Settings.IsGeneralAutofillEnabled = $false
+  $core.add_NavigationStarting({
+   param($coreView,$navigation)
+   if ((Test-GptProfilePage $navigation.Uri) -or $navigation.Uri -match '^(about:blank$|blob:)') { return }
+   $navigation.Cancel = $true
+   if ($script:activeWeb -eq $script:gptWeb -and $navigation.Uri -match '^https?://') { Navigate-PrivatePage $navigation.Uri }
+  })
+  $core.add_NewWindowRequested({
+   param($coreView,$request)
+   $request.Handled = $true
+   if ($script:activeWeb -ne $script:gptWeb) { return }
+   if ((Test-GptProfilePage $request.Uri) -or $request.Uri -match '^blob:') { $coreView.Navigate($request.Uri) }
+   elseif ($request.Uri -match '^https?://') { Navigate-PrivatePage $request.Uri }
+  })
+  if ($target) { Open-GptPage $target }
+ })
+ try {
+  $script:gptInitializing = $true
+  [void]$view.Handle
+  [void]$view.EnsureCoreWebView2Async($null)
+ } catch {
+  $script:gptInitializing = $false
+  $script:gptPendingUrl = ''
+  $view.Dispose()
+  $script:gptWeb = $null
+  throw
+ }
+}
+
+function Navigate($url) {
+ try {
+  $absolute = Convert-Url $url
+  $uri = [Uri]$absolute
+  if (($uri.Host -in @('chatgpt.com','chat.openai.com') -or $script:activeWeb -eq $script:gptWeb) -and
+      (Test-GptProfilePage $absolute)) {
+   Open-GptPage $absolute
+  } else { Navigate-PrivatePage $absolute }
+ } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'주소 확인') }
+}
 function Edit-Macro([int]$i){
  $d=New-Object Windows.Forms.Form;$d.Text='즐겨찾기 등록';$d.StartPosition='CenterParent';$d.ClientSize=New-Object Drawing.Size(420,180);$d.Font=$form.Font
  $l=New-Object Windows.Forms.Label;$l.Text='이름';$l.SetBounds(15,15,370,22);$d.Controls.Add($l)
@@ -64,7 +811,7 @@ function Edit-Macro([int]$i){
  $u=New-Object Windows.Forms.TextBox;$u.SetBounds(15,100,390,28);$d.Controls.Add($u)
  if($i -ge 0){$n.Text=$macros[$i].Name;$u.Text=$macros[$i].Urls[0]}
  $ok=New-Button '저장' $d 310 140 95 30 '#186751' 'White';$cancel=New-Button '취소' $d 205 140 95 30;$ok.DialogResult='OK';$cancel.DialogResult='Cancel';$d.AcceptButton=$ok;$d.CancelButton=$cancel
- if($d.ShowDialog($form)-eq'OK'){try{$item=[pscustomobject]@{Name=$n.Text.Trim();Urls=@((Convert-Url $u.Text));Icon=$n.Text.Substring(0,1)};if(!$item.Name){throw '이름을 입력하세요.'};if($i -lt 0){$script:macros+=@($item)}else{$script:macros[$i]=$item};Save-Json $macroFile $macros;Render-Favorites}catch{[void][Windows.Forms.MessageBox]::Show($_.Exception.Message)}}
+ if($d.ShowDialog($form)-eq'OK'){try{$name=$n.Text.Trim();if(!$name){throw '이름을 입력하세요.'};$item=[pscustomobject]@{Name=$name;Urls=@((Convert-Url $u.Text));Icon=$name.Substring(0,1)};if($i -lt 0){$script:macros+=@($item)}else{$script:macros[$i]=$item};Save-Json $macroFile $macros;Render-Favorites}catch{[void][Windows.Forms.MessageBox]::Show($_.Exception.Message)}}
  $d.Dispose()
 }
 function Edit-Phrase([int]$i){
@@ -75,61 +822,531 @@ function Edit-Phrase([int]$i){
  $v=New-Object Windows.Forms.TextBox;$v.SetBounds(15,102,410,165);$v.Multiline=$true;$v.ScrollBars='Vertical';$v.AcceptsReturn=$true;$d.Controls.Add($v)
  if($i -ge 0){$n.Text=$phrases[$i].Name;$v.Text=$phrases[$i].Text}
  $ok=New-Button '저장' $d 330 285 95 30 '#186751' 'White';$cancel=New-Button '취소' $d 225 285 95 30;$ok.DialogResult='OK';$cancel.DialogResult='Cancel';$d.AcceptButton=$ok;$d.CancelButton=$cancel
- if($d.ShowDialog($form)-eq'OK'){if(!$n.Text.Trim() -or !$v.Text){[void][Windows.Forms.MessageBox]::Show('이름과 내용을 입력하세요.')}else{$item=[pscustomobject]@{Name=$n.Text.Trim();Text=$v.Text};if($i -lt 0){$script:phrases+=@($item)}else{$script:phrases[$i]=$item};Save-Json $phraseFile $phrases;Render-Phrases}}
+ if($d.ShowDialog($palette)-eq'OK'){if(!$n.Text.Trim() -or !$v.Text){[void][Windows.Forms.MessageBox]::Show('이름과 내용을 입력하세요.')}else{$item=[pscustomobject]@{Name=$n.Text.Trim();Text=$v.Text};if($i -lt 0){$script:phrases+=@($item)}else{$script:phrases[$i]=$item};Save-Json $phraseFile $phrases;Render-Phrases}}
  $d.Dispose()
 }
 function Render-Favorites{
  $favPanel.Controls.Clear()
  for($i=0;$i -lt $macros.Count;$i++){
-  $idx=$i;$m=$macros[$idx];$b=New-Button ($m.Icon+'  '+$m.Name) $favPanel 0 0 125 36 'White' '#23483E';$b.Margin=New-Object Windows.Forms.Padding(2);$b.TextAlign='MiddleLeft';$b.AutoEllipsis=$true;$b.Tag=$idx;$b.Add_Click({param($sender,$e);Navigate $script:macros[$sender.Tag].Urls[0]})
+  $idx=$i;$m=$macros[$idx];$b=New-RibbonItem ([string]$m.Name) 0xE734 $favPanel;$b.Tag=[string]$m.Urls[0];$b.Add_Click({param($sender,$eventArgs);if($sender -and $sender.Tag){Navigate ([string]$sender.Tag)}})
   $menu=New-Object Windows.Forms.ContextMenuStrip;$e=$menu.Items.Add('수정');$e.Tag=$idx;$e.Add_Click({param($sender,$e);Edit-Macro $sender.Tag});$r=$menu.Items.Add('삭제');$r.Tag=$idx;$r.Add_Click({param($sender,$e);$ix=$sender.Tag;$script:macros=@(for($j=0;$j -lt $macros.Count;$j++){if($j-ne$ix){$macros[$j]}});Save-Json $macroFile $macros;Render-Favorites});$b.ContextMenuStrip=$menu
  }
+ Finish-RibbonList $favPanel
 }
 function Insert-Phrase($text){
  $json=ConvertTo-Json -Compress -InputObject ([string]$text)
  $js="(()=>{const t=$json,e=document.activeElement;if(e&&(e.isContentEditable||/^(INPUT|TEXTAREA)$/.test(e.tagName))){if(e.isContentEditable){document.execCommand('insertText',false,t)}else{const a=e.selectionStart??e.value.length,b=e.selectionEnd??e.value.length;e.setRangeText(t,a,b,'end')}e.dispatchEvent(new Event('input',{bubbles:true}));return}navigator.clipboard.writeText(t).catch(()=>{})})()"
- [void]$web.CoreWebView2.ExecuteScriptAsync($js)
+ [void]$script:activeWeb.CoreWebView2.ExecuteScriptAsync($js)
 }
-function Render-Phrases{
- $phrasePanel.Controls.Clear();$q=$search.Text.Trim()
- for($i=0;$i -lt $phrases.Count;$i++){
-  $idx=$i;$p=$phrases[$idx];if($q -and $p.Name.IndexOf($q,[StringComparison]::OrdinalIgnoreCase)-lt 0 -and $p.Text.IndexOf($q,[StringComparison]::OrdinalIgnoreCase)-lt 0){continue}
-  $b=New-Button $p.Name $phrasePanel 0 0 252 34 'White' '#23483E';$b.TextAlign='MiddleLeft';$b.AutoEllipsis=$true;$b.Tag=$idx;$b.Add_Click({param($sender,$e);Insert-Phrase $script:phrases[$sender.Tag].Text})
-  $menu=New-Object Windows.Forms.ContextMenuStrip;$e=$menu.Items.Add('수정');$e.Tag=$idx;$e.Add_Click({param($sender,$e);Edit-Phrase $sender.Tag});$r=$menu.Items.Add('삭제');$r.Tag=$idx;$r.Add_Click({param($sender,$e);$ix=$sender.Tag;$script:phrases=@(for($j=0;$j -lt $phrases.Count;$j++){if($j-ne$ix){$phrases[$j]}});Save-Json $phraseFile $phrases;Render-Phrases});$b.ContextMenuStrip=$menu
+function Render-Phrases {
+ $query = $search.Text.Trim()
+ $phraseList.BeginUpdate()
+ try {
+  $phraseList.Items.Clear()
+  $script:phraseMatches = @(for ($i = 0; $i -lt $phrases.Count; $i++) {
+   $phrase = $phrases[$i]
+   if ($query -and ([string]$phrase.Name).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and
+       ([string]$phrase.Text).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+   [void]$phraseList.Items.Add([string]$phrase.Name)
+   $i
+  })
+ } finally {
+  $phraseList.EndUpdate()
+ }
+ if ($phraseList.Items.Count) {
+  $phraseHint.Text = '클릭해 입력 · 우클릭으로 수정 또는 삭제'
+ } elseif ($query) {
+  $phraseHint.Text = '검색 결과가 없습니다.'
+ } else {
+  $phraseHint.Text = '+ 추가를 눌러 문구를 저장하세요.'
  }
 }
+
+function Toggle-PhrasePalette($target = $null) {
+ if ($palette.Visible) {
+  $palette.Hide()
+  return
+ }
+ $script:phraseTarget = $target
+ if ($null -ne $target) {
+  $point = [Windows.Forms.Cursor]::Position
+  $area = [Windows.Forms.Screen]::FromHandle($target.Window).WorkingArea
+ } else {
+  $point = $paletteButton.PointToScreen([Drawing.Point]::new(0, $paletteButton.Height + 5))
+  $area = [Windows.Forms.Screen]::FromControl($paletteButton).WorkingArea
+ }
+ $x = [Math]::Max($area.Left, [Math]::Min($point.X, $area.Right - $palette.Width))
+ $y = [Math]::Max($area.Top, [Math]::Min($point.Y, $area.Bottom - $palette.Height))
+ $palette.Location = [Drawing.Point]::new($x, $y)
+ Render-Phrases
+ $palette.TopMost = $null -ne $target
+ if ($null -ne $target) {
+  $palette.Owner = $null
+  $palette.Show()
+ } else {
+  $palette.Show($form)
+ }
+ $palette.Activate()
+ [void]$search.Focus()
+ $search.SelectAll()
+}
+
+function Use-PalettePhrase([int]$row) {
+ if ($row -lt 0 -or $row -ge $script:phraseMatches.Count) { return }
+ $text = [string]$phrases[$script:phraseMatches[$row]].Text
+ $target = $script:phraseTarget
+ $script:phraseTarget = $null
+ if (!$text) { return }
+ if ($null -eq $target -and !('PalettePasteTarget' -as [type])) {
+  $palette.Hide()
+  if ($script:activeWeb.CoreWebView2) {
+   [void]$script:activeWeb.Focus()
+   Insert-Phrase $text
+  }
+  return
+ }
+ $prepare = $null
+ if ($null -eq $target) {
+  $target = [PalettePasteTarget]::ForWindow($form.Handle)
+  $prepare = [Action]{ [void]$script:activeWeb.Focus() }
+ }
+ $result = $target.Paste($text, $prepare)
+ if ($result -eq 'ClipboardUnavailable') {
+  if ($null -eq $prepare) { $script:phraseTarget = $target }
+  [void][Windows.Forms.MessageBox]::Show($palette, '클립보드를 사용할 수 없습니다. 잠시 뒤 문구를 다시 선택하세요.', '자동 입력 팔레트')
+  return
+ }
+ $palette.Hide()
+ if ($result -eq 'Copied') {
+  [void][Windows.Forms.MessageBox]::Show('문구를 복사했습니다. 입력할 칸에서 Ctrl+V를 누르세요.', '자동 입력 팔레트')
+ }
+}
+
+function Start-PaletteHotkey {
+ try {
+  Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+  $references = @('System.dll', 'System.Windows.Forms.dll',
+   [System.Windows.Automation.AutomationElement].Assembly.Location,
+   [System.Windows.Automation.ControlType].Assembly.Location)
+  Add-Type -ReferencedAssemblies $references -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Automation;
+using System.Windows.Forms;
+
+internal static class PaletteWindows {
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MouseInput {
+        internal int X, Y;
+        internal uint Data, Flags, Time;
+        internal UIntPtr Extra;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct KeyInput {
+        internal ushort Key, Scan;
+        internal uint Flags, Time;
+        internal UIntPtr Extra;
+    }
+    [StructLayout(LayoutKind.Explicit)]
+    internal struct InputData {
+        [FieldOffset(0)] internal MouseInput Mouse;
+        [FieldOffset(0)] internal KeyInput Key;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Input {
+        internal uint Type;
+        internal InputData Data;
+    }
+    [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] internal static extern bool IsWindow(IntPtr window);
+    [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    internal static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+    [DllImport("user32.dll")] internal static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] internal static extern uint SendInput(uint count, [In] Input[] input, int size);
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
+    [DllImport("user32.dll")] internal static extern bool UnregisterHotKey(IntPtr window, int id);
+
+    private static Input KeyEvent(ushort key, bool up) {
+        Input input = new Input();
+        input.Type = 1;
+        input.Data.Key.Key = key;
+        input.Data.Key.Flags = up ? 2u : 0u;
+        return input;
+    }
+
+    internal static bool ControlShortcut(ushort key) {
+        Input[] keys = { KeyEvent(0x11, false), KeyEvent(key, false), KeyEvent(key, true), KeyEvent(0x11, true) };
+        int size = Marshal.SizeOf(typeof(Input));
+        uint sent = SendInput((uint)keys.Length, keys, size);
+        if (sent > 0 && sent < keys.Length) {
+            Input[] release = { KeyEvent(key, true), KeyEvent(0x11, true) };
+            SendInput((uint)release.Length, release, size);
+        }
+        return sent == keys.Length;
+    }
+
+    internal static bool ModifiersHeld() {
+        return GetAsyncKeyState(0x10) < 0 || GetAsyncKeyState(0x11) < 0 ||
+            GetAsyncKeyState(0x12) < 0 || GetAsyncKeyState(0x5B) < 0 || GetAsyncKeyState(0x5C) < 0;
+    }
+}
+
+public sealed class PalettePasteTarget {
+    public enum PasteResult { Sent, Copied, ClipboardUnavailable }
+    public IntPtr Window { get; private set; }
+    private readonly uint process, thread;
+    private AutomationElement edit;
+    private bool explorerSearch;
+
+    private PalettePasteTarget(IntPtr window) {
+        Window = window;
+        thread = PaletteWindows.GetWindowThreadProcessId(window, out process);
+    }
+
+    public static PalettePasteTarget ForWindow(IntPtr window) { return new PalettePasteTarget(window); }
+
+    public static PalettePasteTarget Capture(IntPtr browser, IntPtr palette) {
+        IntPtr window = PaletteWindows.GetForegroundWindow();
+        if (window == IntPtr.Zero || window == browser || window == palette ||
+            Control.FromHandle(window) != null) return null;
+        PalettePasteTarget target = new PalettePasteTarget(window);
+        StringBuilder name = new StringBuilder(64);
+        PaletteWindows.GetClassName(window, name, name.Capacity);
+        bool explorer = name.ToString() == "CabinetWClass" || name.ToString() == "ExploreWClass";
+        target.edit = Probe(delegate {
+            if (!target.IsFocused()) return null;
+            AutomationElement element = AutomationElement.FocusedElement;
+            return element != null && element.Current.ControlType == ControlType.Edit ? element : null;
+        }, 250);
+        if (explorer)
+            target.explorerSearch = target.edit == null || Probe(delegate { return IsSearchEdit(target.edit); }, 250);
+        return target;
+    }
+
+    private bool IsFocused() {
+        uint currentProcess;
+        return PaletteWindows.GetForegroundWindow() == Window &&
+            PaletteWindows.GetWindowThreadProcessId(Window, out currentProcess) == thread &&
+            currentProcess == process;
+    }
+
+    // External accessibility providers can be slow. Keep their calls off the UI thread,
+    // and never read the contents of the target field.
+    private static T Probe<T>(Func<T> read, int wait) {
+        Task<T> task = Task.Factory.StartNew(delegate {
+            try { return read(); } catch (Exception) { return default(T); }
+        });
+        return task.Wait(wait) ? task.Result : default(T);
+    }
+
+    private static bool IsSearchEdit(AutomationElement element) {
+        if (element == null || element.Current.ControlType != ControlType.Edit) return false;
+        for (int depth = 0; element != null && depth < 5; depth++, element = TreeWalker.RawViewWalker.GetParent(element)) {
+            var info = element.Current;
+            if (info.ControlType == ControlType.Window) return false;
+            string label = (info.Name ?? "") + " " + info.AutomationId + " " + info.ClassName;
+            if (label.IndexOf("검색", StringComparison.Ordinal) >= 0 ||
+                label.IndexOf("search", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        }
+        return false;
+    }
+
+    private bool RestoreInput() {
+        if (edit == null && !explorerSearch) return true;
+        if (edit != null && Probe(delegate {
+            if (!IsFocused()) return false;
+            return Automation.Compare(edit, AutomationElement.FocusedElement);
+        }, 250)) return true;
+        if (explorerSearch) {
+            if (!IsFocused() || PaletteWindows.ModifiersHeld() || !PaletteWindows.ControlShortcut(0x45)) return false;
+            return Probe(delegate {
+                for (int attempt = 0; attempt < 8 && IsFocused(); attempt++) {
+                    if (IsSearchEdit(AutomationElement.FocusedElement)) return true;
+                    Thread.Sleep(35);
+                }
+                return false;
+            }, 400);
+        }
+        return Probe(delegate {
+            if (!IsFocused()) return false;
+            edit.SetFocus();
+            return IsFocused() && Automation.Compare(edit, AutomationElement.FocusedElement);
+        }, 250);
+    }
+
+    public static bool CopyText(string text) {
+        try {
+            using (MemoryStream exclude = new MemoryStream(new byte[4])) {
+                DataObject data = new DataObject();
+                data.SetData(DataFormats.UnicodeText, true, text);
+                data.SetData("ExcludeClipboardContentFromMonitorProcessing", false, exclude);
+                Clipboard.SetDataObject(data, true, 8, 25);
+            }
+            return true;
+        } catch (ExternalException) {
+            return false;
+        }
+    }
+
+    public PasteResult Paste(string text, Action prepareInput) {
+        if (!CopyText(text)) return PasteResult.ClipboardUnavailable;
+        uint currentProcess;
+        if (thread == 0 || !PaletteWindows.IsWindow(Window) ||
+            PaletteWindows.GetWindowThreadProcessId(Window, out currentProcess) != thread ||
+            currentProcess != process) return PasteResult.Copied;
+        PaletteWindows.SetForegroundWindow(Window);
+        for (int attempt = 0; attempt < 16 && !IsFocused(); attempt++) Thread.Sleep(20);
+        if (!IsFocused()) return PasteResult.Copied;
+        if (prepareInput != null) prepareInput();
+        for (int attempt = 0; attempt < 10 && PaletteWindows.ModifiersHeld(); attempt++) Thread.Sleep(20);
+        return IsFocused() && !PaletteWindows.ModifiersHeld() && RestoreInput() &&
+            IsFocused() && !PaletteWindows.ModifiersHeld() && PaletteWindows.ControlShortcut(0x56)
+            ? PasteResult.Sent : PasteResult.Copied;
+    }
+}
+
+public sealed class PaletteHotkey : NativeWindow, IDisposable {
+    public event EventHandler Pressed;
+    public PaletteHotkey() {
+        CreateParams parameters = new CreateParams();
+        parameters.Parent = new IntPtr(-3);
+        CreateHandle(parameters);
+        if (!PaletteWindows.RegisterHotKey(Handle, 1, 0x4003, 0x50)) {
+            int error = Marshal.GetLastWin32Error();
+            DestroyHandle();
+            throw new Win32Exception(error);
+        }
+    }
+    protected override void WndProc(ref Message message) {
+        if (message.Msg == 0x0312 && message.WParam == new IntPtr(1)) {
+            EventHandler handler = Pressed;
+            if (handler != null) handler(this, EventArgs.Empty);
+            return;
+        }
+        base.WndProc(ref message);
+    }
+    public void Dispose() {
+        if (Handle == IntPtr.Zero) return;
+        PaletteWindows.UnregisterHotKey(Handle, 1);
+        DestroyHandle();
+    }
+}
+'@
+  $script:paletteHotkey = [PaletteHotkey]::new()
+  $script:paletteHotkey.add_Pressed({
+   if ([Windows.Forms.Form]::ActiveForm -and
+       [Windows.Forms.Form]::ActiveForm -ne $form -and
+       [Windows.Forms.Form]::ActiveForm -ne $palette) { return }
+   $target = [PalettePasteTarget]::Capture($form.Handle, $palette.Handle)
+   Toggle-PhrasePalette $target
+  })
+  $tooltips.SetToolTip($paletteButton, '자동 입력 팔레트 (Ctrl+Alt+P)')
+ } catch {
+  if ($null -ne $script:paletteHotkey) { $script:paletteHotkey.Dispose() }
+  $tooltips.SetToolTip($paletteButton, '자동 입력 팔레트 (Windows 단축키 등록 실패)')
+ }
+}
+
+$phraseMenu = New-Object Windows.Forms.ContextMenuStrip
+$editPhraseItem = $phraseMenu.Items.Add('수정')
+$deletePhraseItem = $phraseMenu.Items.Add('삭제')
+$editPhraseItem.Add_Click({
+ $row = $phraseList.SelectedIndex
+ if ($row -ge 0) { Edit-Phrase $script:phraseMatches[$row] }
+})
+$deletePhraseItem.Add_Click({
+ $row = $phraseList.SelectedIndex
+ if ($row -lt 0) { return }
+ $index = $script:phraseMatches[$row]
+ $script:phrases = @(for ($i = 0; $i -lt $phrases.Count; $i++) {
+  if ($i -ne $index) { $phrases[$i] }
+ })
+ Save-Json $phraseFile $phrases
+ Render-Phrases
+})
+$phraseList.ContextMenuStrip = $phraseMenu
+$phraseMenu.Add_Opening({ param($sender, $eventArgs) $eventArgs.Cancel = $phraseList.SelectedIndex -lt 0 })
+$phraseList.Add_MouseDown({
+ param($sender, $eventArgs)
+ if ($eventArgs.Button -eq 'Right') { $sender.SelectedIndex = $sender.IndexFromPoint($eventArgs.Location) }
+})
+$phraseList.Add_MouseClick({
+ param($sender, $eventArgs)
+ if ($eventArgs.Button -eq 'Left') { Use-PalettePhrase ($sender.IndexFromPoint($eventArgs.Location)) }
+})
+$phraseList.Add_KeyDown({
+ param($sender, $eventArgs)
+ if ($eventArgs.KeyCode -eq 'Enter') {
+  Use-PalettePhrase $sender.SelectedIndex
+  $eventArgs.SuppressKeyPress = $true
+ }
+})
+
+function Get-BackupKey([byte[]]$salt) {
+ $derive=New-Object Security.Cryptography.Rfc2898DeriveBytes($script:sessionPassword,$salt,310000)
+ try{return $derive.GetBytes(64)}finally{$derive.Dispose()}
+}
+function Save-Settings {
+ [IO.Directory]::CreateDirectory($root)|Out-Null
+ $obj=@{BackupFolder=$script:backupFolder}|ConvertTo-Json -Compress
+ [IO.File]::WriteAllText($settingsFile,$obj,(New-Object Text.UTF8Encoding($false)))
+}
+function Show-StorageSettings {
+ $d=New-Object Windows.Forms.Form;$d.Text='저장 위치';$d.StartPosition='CenterParent';$d.ClientSize=New-Object Drawing.Size(720,230);$d.Font=$form.Font;$d.BackColor='#F0F5F1'
+ $localLabel=New-Object Windows.Forms.Label;$localLabel.Text='이 PC 저장 위치 (Windows 계정으로 암호화)';$localLabel.SetBounds(18,18,650,24);$d.Controls.Add($localLabel)
+ $localPath=New-Object Windows.Forms.TextBox;$localPath.SetBounds(18,44,560,28);$localPath.ReadOnly=$true;$localPath.Text=$root;$d.Controls.Add($localPath)
+ $open=New-Button '폴더 열기' $d 590 42 110 32;$open.Add_Click({[IO.Directory]::CreateDirectory($root)|Out-Null;Start-Process explorer.exe -ArgumentList $root})
+ $backupLabel=New-Object Windows.Forms.Label;$backupLabel.Text='다른 PC로 옮기는 암호화 백업 파일의 저장 위치';$backupLabel.SetBounds(18,91,650,24);$d.Controls.Add($backupLabel)
+ $backupPath=New-Object Windows.Forms.TextBox;$backupPath.SetBounds(18,117,560,28);$backupPath.Text=$script:backupFolder;$d.Controls.Add($backupPath)
+ $browse=New-Button '폴더 선택' $d 590 115 110 32;$browse.Add_Click({$pick=New-Object Windows.Forms.FolderBrowserDialog;$pick.Description='암호화 백업 파일을 저장할 폴더를 선택하세요.';if(Test-Path $backupPath.Text){$pick.SelectedPath=$backupPath.Text};if($pick.ShowDialog($d)-eq'OK'){$backupPath.Text=$pick.SelectedPath};$pick.Dispose()})
+ $save=New-Button '저장' $d 605 175 95 32 '#186751' 'White';$cancel=New-Button '닫기' $d 500 175 95 32;$save.Add_Click({if(-not [IO.Path]::IsPathRooted($backupPath.Text)){[void][Windows.Forms.MessageBox]::Show($d,'백업 폴더 경로를 선택하세요.','경로 확인');return};$script:backupFolder=$backupPath.Text.Trim();[IO.Directory]::CreateDirectory($script:backupFolder)|Out-Null;Save-Settings;[void][Windows.Forms.MessageBox]::Show($d,('백업 위치를 저장했습니다.'+[Environment]::NewLine+$script:backupFolder),'저장 완료');$d.Close()})
+ $cancel.Add_Click({$d.Close()});[void]$d.ShowDialog($form);$d.Dispose()
+}
+function Export-Backup {
+ try{[IO.Directory]::CreateDirectory($script:backupFolder)|Out-Null}catch{[void][Windows.Forms.MessageBox]::Show($form,('백업 폴더에 접근할 수 없습니다.'+[Environment]::NewLine+$script:backupFolder),'경로 오류');return}
+ $target=Join-Path $script:backupFolder ('PersonalMacroBrowser-'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'.pmb')
+ $payload=@{version=1;macros=@($macros);phrases=@($phrases);profile=$personalInfo}|ConvertTo-Json -Depth 8 -Compress
+ $plain=[Text.Encoding]::UTF8.GetBytes($payload)
+ $salt=New-Object byte[] 16;$iv=New-Object byte[] 16
+ $rng=[Security.Cryptography.RandomNumberGenerator]::Create();$rng.GetBytes($salt);$rng.GetBytes($iv);$rng.Dispose()
+ $keys=Get-BackupKey $salt
+ $aes=[Security.Cryptography.Aes]::Create();$aes.KeySize=256;$aes.Mode='CBC';$aes.Padding='PKCS7';$aes.Key=$keys[0..31];$aes.IV=$iv
+ try{
+  $encryptor=$aes.CreateEncryptor();$cipher=$encryptor.TransformFinalBlock($plain,0,$plain.Length)
+  $body=[byte[]]($salt+$iv+$cipher)
+  $hmac=[Security.Cryptography.HMACSHA256]::new([byte[]]$keys[32..63])
+  try{$tag=$hmac.ComputeHash($body)}finally{$hmac.Dispose()}
+  [IO.File]::WriteAllBytes($target,[byte[]]([Text.Encoding]::ASCII.GetBytes('PMB1')+$body+$tag))
+  [void][Windows.Forms.MessageBox]::Show($form,('암호화 백업을 저장했습니다.'+[Environment]::NewLine+$target+[Environment]::NewLine+'다른 PC에서는 같은 잠금 비밀번호로 가져오세요.'),'백업 완료')
+ }catch{[void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'백업 실패')}
+ finally{$aes.Dispose();[Array]::Clear($keys,0,$keys.Length);[Array]::Clear($plain,0,$plain.Length)}
+}
+function Import-Backup {
+ $dialog=New-Object Windows.Forms.OpenFileDialog;$dialog.Filter='개인 브라우저 암호화 백업 (*.pmb)|*.pmb';$dialog.InitialDirectory=$script:backupFolder;$dialog.RestoreDirectory=$true
+ if($dialog.ShowDialog($form)-ne'OK'){$dialog.Dispose();return}
+ try{
+  $data=[IO.File]::ReadAllBytes($dialog.FileName)
+  if($data.Length -lt 68 -or [Text.Encoding]::ASCII.GetString($data,0,4) -ne 'PMB1'){throw '백업 파일 형식이 올바르지 않습니다.'}
+  $salt=[byte[]]$data[4..19];$iv=[byte[]]$data[20..35];$tag=[byte[]]$data[($data.Length-32)..($data.Length-1)]
+  $body=[byte[]]$data[4..($data.Length-33)]
+  $keys=Get-BackupKey $salt
+  $hmac=[Security.Cryptography.HMACSHA256]::new([byte[]]$keys[32..63])
+  try{$expected=$hmac.ComputeHash($body)}finally{$hmac.Dispose()}
+  $difference=0;for($k=0;$k -lt 32;$k++){$difference=$difference -bor ($tag[$k] -bxor $expected[$k])}
+  if($difference -ne 0){throw '백업 비밀번호가 다르거나 파일이 손상되었습니다.'}
+  $cipher=[byte[]]$data[36..($data.Length-33)]
+  $aes=[Security.Cryptography.Aes]::Create();$aes.KeySize=256;$aes.Mode='CBC';$aes.Padding='PKCS7';$aes.Key=$keys[0..31];$aes.IV=$iv
+  try{$decryptor=$aes.CreateDecryptor();$plain=$decryptor.TransformFinalBlock($cipher,0,$cipher.Length)}finally{$aes.Dispose()}
+  $payload=ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($plain))
+  if($payload.version -ne 1){throw '지원하지 않는 백업 버전입니다.'}
+  $script:macros=@(Read-FavoriteRows $payload.macros);$script:phrases=@(Expand-Records $payload.phrases);$script:personalInfo=$payload.profile
+  $script:backupFolder=Split-Path -Parent $dialog.FileName;Save-Settings
+  Save-Json $macroFile $macros;Save-Json $phraseFile $phrases;Save-Json $profileFile $personalInfo
+  Render-Favorites;Render-Phrases
+  [void][Windows.Forms.MessageBox]::Show($form,'즐겨찾기, 문구, 자동완성 정보를 가져왔습니다.','복원 완료')
+ }catch{[void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'복원 실패')}
+ finally{if($keys){[Array]::Clear($keys,0,$keys.Length)};if($plain){[Array]::Clear($plain,0,$plain.Length)};$dialog.Dispose()}
+}
+function Edit-Profile {
+ $d=New-Object Windows.Forms.Form;$d.Text='내 자동완성 정보';$d.StartPosition='CenterParent';$d.ClientSize=New-Object Drawing.Size(440,340);$d.Font=$form.Font;$d.BackColor='#F0F5F1'
+ $fields=@(@('이름','Name'),@('휴대전화','Phone'),@('이메일','Email'),@('주소','Address'))
+ $boxes=@{}
+ $y=18
+ foreach($field in $fields){
+  $l=New-Object Windows.Forms.Label;$l.Text=$field[0];$l.SetBounds(18,$y,380,22);$d.Controls.Add($l)
+  $b=New-Object Windows.Forms.TextBox;$b.SetBounds(18,$y+24,404,28);$savedProperty=$script:personalInfo.PSObject.Properties[$field[1]];if($savedProperty){$b.Text=[string]$savedProperty.Value};$d.Controls.Add($b);$boxes[$field[1]]=$b
+  $y+=70
+ }
+ $ok=New-Button '저장' $d 327 302 95 30 '#186751' 'White';$cancel=New-Button '취소' $d 222 302 95 30;$ok.DialogResult='OK';$cancel.DialogResult='Cancel';$d.AcceptButton=$ok;$d.CancelButton=$cancel
+ if($d.ShowDialog($form)-eq'OK'){
+  $script:personalInfo=[pscustomobject]@{Name=$boxes.Name.Text.Trim();Phone=$boxes.Phone.Text.Trim();Email=$boxes.Email.Text.Trim();Address=$boxes.Address.Text.Trim()}
+  Save-Json $profileFile $personalInfo
+ }
+ $d.Dispose()
+}
+function Fill-Profile {
+ $values=@{Name=[string]$personalInfo.Name;Phone=[string]$personalInfo.Phone;Email=[string]$personalInfo.Email;Address=[string]$personalInfo.Address}|ConvertTo-Json -Compress
+ $js="(()=>{const v=$values;const map=[['Name',['name','given-name','full-name'],['name','fullname','first_name','firstname']],['Phone',['tel','tel-national'],['phone','mobile','tel']],['Email',['email'],['email']],['Address',['street-address'],['address','street']]];let n=0;for(const [k,autos,names]of map){const val=v[k];if(!val)continue;let els=[];for(const a of autos)els.push(...document.querySelectorAll('[autocomplete='+JSON.stringify(a)+']'));for(const a of names)els.push(...document.querySelectorAll('input[name*='+JSON.stringify(a)+'],input[id*='+JSON.stringify(a)+']'));for(const e of new Set(els)){if(!e.value&&!e.disabled&&e.type!=='hidden'){const setter=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value')?.set;if(setter)setter.call(e,val);else e.value=val;e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));n++}}}return n})()"
+ [void]$script:activeWeb.CoreWebView2.ExecuteScriptAsync($js)
+}
+
 $addMacro.Add_Click({Edit-Macro -1});$addPhrase.Add_Click({Edit-Phrase -1});$search.Add_TextChanged({Render-Phrases})
-$web.add_NavigationCompleted({$address.Text=$web.Source.ToString()})
+$web.add_NavigationCompleted({if($script:activeWeb -eq $web -and $web.Source){$address.Text=$web.Source.AbsoluteUri}})
 $web.add_CoreWebView2InitializationCompleted({
  if($web.CoreWebView2){$web.CoreWebView2.Settings.AreDefaultContextMenusEnabled=$true;$web.CoreWebView2.add_WebMessageReceived({param($sender,$args);$msg=$args.TryGetWebMessageAsString();if($msg -match '^https?://'){Navigate $msg}});$web.CoreWebView2.NavigateToString($script:homeHtml)}
 })
-$back.Add_Click({if($web.CoreWebView2 -and $web.CoreWebView2.CanGoBack){$web.CoreWebView2.GoBack()}})
-$forward.Add_Click({if($web.CoreWebView2 -and $web.CoreWebView2.CanGoForward){$web.CoreWebView2.GoForward()}})
-$refresh.Add_Click({if($web.CoreWebView2){$web.CoreWebView2.Reload()}})
-$homeButton.Add_Click({if($web.CoreWebView2){$web.CoreWebView2.NavigateToString($script:homeHtml)}})
+$back.Add_Click({$core=$script:activeWeb.CoreWebView2;if($core -and $core.CanGoBack){$core.GoBack()}})
+$forward.Add_Click({$core=$script:activeWeb.CoreWebView2;if($core -and $core.CanGoForward){$core.GoForward()}})
+$refresh.Add_Click({$core=$script:activeWeb.CoreWebView2;if($core){$core.Reload()}})
+$homeButton.Add_Click({
+ $script:gptPendingUrl = ''
+ Set-ActiveWebView $web
+ if ($web.CoreWebView2) { $web.CoreWebView2.NavigateToString($script:homeHtml) }
+})
 $go.Add_Click({Navigate $address.Text});$address.Add_KeyDown({if($_.KeyCode-eq'Enter'){Navigate $address.Text}})
 $baseUrl='https://raw.githubusercontent.com/jsanghwan-rgb/personal-macro-browser/main'
 $appPath=$PSCommandPath
 function Check-Update {
- $update.Enabled=$false;$update.Text='확인 중…'
+ $update.Enabled=$false;$update.Text=[string][char]0xE777;$tooltips.SetToolTip($update,'최신 버전 확인 중…')
+ $files=@()
+ $applied=@()
+ $stamp=[Guid]::NewGuid().ToString('N')
  try {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $m=Invoke-RestMethod "$baseUrl/update.json" -TimeoutSec 10
-  if([version]$m.version -le [version]'2.1.0'){$update.Text='최신 버전';return}
-  foreach($item in @(@('MacroBrowser.ps1',$m.appSha),@('home.html',$m.homeSha))){
-   $dest=Join-Path $folder $item[0];$tmp=$dest+'.update'
-   Invoke-WebRequest -UseBasicParsing "$baseUrl/$($item[0])" -OutFile $tmp -TimeoutSec 30
-   if((Get-FileHash $tmp).Hash -ne $item[1]){throw '업데이트 파일 검증 실패'}
-   if([IO.File]::Exists($dest)){[IO.File]::Replace($tmp,$dest,$dest+'.bak')}else{[IO.File]::Move($tmp,$dest)}
+  if([version]$m.version -le [version]'2.6.4'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  $files=@(
+   [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
+   [pscustomobject]@{Name='home.html'; Path=(Join-Path $root 'home.html'); Hash=$m.homeSha}
+  )
+  foreach($item in $files){
+   $tmp=$item.Path+'.'+$stamp+'.update'
+   Invoke-WebRequest -UseBasicParsing "$baseUrl/$($item.Name)" -OutFile $tmp -TimeoutSec 30
+   if((Get-FileHash $tmp).Hash -ne $item.Hash){throw '업데이트 파일 검증 실패'}
+   if($item.Name -eq 'MacroBrowser.ps1'){
+    $tokens=$null;$errors=$null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($tmp,[ref]$tokens,[ref]$errors)
+    if($errors.Count){throw ('업데이트 스크립트 구문 오류: '+$errors[0].Message)}
+   }
   }
-  Start-Process (Join-Path $PSHOME 'powershell.exe') -ArgumentList ('-NoProfile -STA -ExecutionPolicy Bypass -File "'+$appPath+'"')
+  foreach($item in $files){
+   $tmp=$item.Path+'.'+$stamp+'.update'
+   $backup=$item.Path+'.'+$stamp+'.rollback'
+   if([IO.File]::Exists($item.Path)){[IO.File]::Replace($tmp,$item.Path,$backup)}else{[IO.File]::Move($tmp,$item.Path)}
+   $applied=@($item)+$applied
+  }
+  Start-Process -FilePath (Join-Path $folder 'MacroBrowser.exe') -WorkingDirectory $folder
+  foreach($item in $applied){Remove-Item -LiteralPath ($item.Path+'.'+$stamp+'.rollback') -ErrorAction SilentlyContinue}
+  $applied=@()
   $form.Close()
- }catch{$update.Text='업데이트 확인';[void][Windows.Forms.MessageBox]::Show($_.Exception.Message,'업데이트')}
- finally{$update.Enabled=$true}
+ }catch{
+  $message=$_.Exception.Message
+  foreach($item in $applied){
+   $backup=$item.Path+'.'+$stamp+'.rollback'
+   try{
+    if([IO.File]::Exists($backup)){[IO.File]::Replace($backup,$item.Path,[NullString]::Value)}
+    else{[IO.File]::Delete($item.Path)}
+   }catch{$message+=[Environment]::NewLine+'복구 파일을 확인하세요: '+$backup}
+  }
+  $tooltips.SetToolTip($update,'업데이트 확인 실패')
+  [void][Windows.Forms.MessageBox]::Show($message,'업데이트')
+ }finally{
+  foreach($item in $files){Remove-Item -LiteralPath ($item.Path+'.'+$stamp+'.update') -ErrorAction SilentlyContinue}
+  $update.Enabled=$true
+ }
 }
 $update.Add_Click({Check-Update})
+$lockButton.Add_Click({Start-Process -FilePath (Join-Path $folder 'MacroBrowser.exe') -WorkingDirectory $folder;$form.Close()})
 
-$homePath=Join-Path $folder 'home.html'
+$homePath=Join-Path $root 'home.html'
 $script:homeHtml=[IO.File]::ReadAllText($homePath)
 try {
  [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
@@ -137,16 +1354,26 @@ try {
  try {$xml=New-Object Xml.XmlDocument;$xml.XmlResolver=$null;$xml.LoadXml($client.DownloadString('https://www.yna.co.kr/rss/news.xml'))}finally{$client.Dispose()}
  $items=@($xml.SelectNodes('/rss/channel/item')|Select-Object -First 6)
  $list=foreach($item in $items){$url=$item.SelectSingleNode('link').InnerText;$name=$item.SelectSingleNode('title').InnerText;if($url -match '^https://([a-z0-9-]+\.)*yna\.co\.kr/'){ '<li><a href="'+[Security.SecurityElement]::Escape($url)+'">'+[Security.SecurityElement]::Escape($name)+'</a></li>' }}
- if($list){$script:homeHtml=$script:homeHtml.Replace('<li><a href="https://www.yna.co.kr/">연합뉴스에서 최신 기사 보기 ↗</a></li>',$list -join '')}
+ if($list){$script:homeHtml=$script:homeHtml.Replace('<!--HEADLINES-->',$list -join '')}
 } catch {}
 Render-Favorites;Render-Phrases
-$options=New-Object Microsoft.Web.WebView2.Core.CoreWebView2EnvironmentOptions;$options.AdditionalBrowserArguments='--inprivate'
-$task=[Microsoft.Web.WebView2.Core.CoreWebView2Environment]::CreateAsync($null,$profile,$options)
-while(-not $task.IsCompleted){[Windows.Forms.Application]::DoEvents();Start-Sleep -Milliseconds 15}
-$environment=$task.GetAwaiter().GetResult()
-$init=$web.EnsureCoreWebView2Async($environment)
+[Microsoft.Web.WebView2.Core.CoreWebView2Environment]::SetLoaderDllFolderPath($deps)
+$creation=[Microsoft.Web.WebView2.WinForms.CoreWebView2CreationProperties]::new()
+$creation.UserDataFolder=$webProfilePath
+$creation.Language='ko-KR'
+$creation.IsInPrivateModeEnabled=$true
+$web.CreationProperties=$creation
+$form.WindowState='Maximized'
+[void]$form.Handle
+[void]$web.Handle
+$init=$web.EnsureCoreWebView2Async($null)
 while(-not $init.IsCompleted){[Windows.Forms.Application]::DoEvents();Start-Sleep -Milliseconds 15}
-$init.GetAwaiter().GetResult()
-$form.Add_Shown({Check-Update})
-$form.Add_FormClosed({try{$web.Dispose();if(Test-Path $profile){Remove-Item $profile -Recurse -Force -ErrorAction SilentlyContinue}}catch{}})
+[void]$init.GetAwaiter().GetResult()
+$form.Add_Shown({Start-PaletteHotkey;Check-Update})
+$form.Add_FormClosed({
+ if ($null -ne $script:paletteHotkey) { $script:paletteHotkey.Dispose() }
+ $palette.Dispose()
+ if ($script:gptWeb) { try { $script:gptWeb.Dispose() } catch {} }
+ try{$web.Dispose();if(Test-Path $webProfilePath){Remove-Item $webProfilePath -Recurse -Force -ErrorAction SilentlyContinue}}catch{}
+})
 [void]$form.ShowDialog()
