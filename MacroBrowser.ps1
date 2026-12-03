@@ -402,44 +402,66 @@ $locale = [Globalization.CultureInfo]::GetCultureInfo('ko-KR')
 $changes = New-Object 'System.Collections.Generic.List[object]'
 $linkedDates = New-Object 'System.Collections.Generic.List[object]'
 
-function Add-DateChange($cell, [string]$text, [switch]$ForceText) {
+function Add-DateChange($cell, [string]$text, [switch]$ForceText, [switch]$FitText) {
  if ($cell.HasFormula) { throw '날짜 칸에 기존 수식이 있어 값을 덮어쓸 수 없습니다.' }
- if ([string]$cell.Value2 -cne $text) {
-  $changes.Add([pscustomobject]@{ Cell=$cell; Text=$text; ForceText=$ForceText.IsPresent })
+ if ([string]$cell.Value2 -cne $text -or ($FitText -and !$cell.ShrinkToFit)) {
+  $changes.Add([pscustomobject]@{ Cell=$cell; Text=$text; ForceText=$ForceText.IsPresent; FitText=$FitText.IsPresent })
  }
 }
 
-function Get-ReportWeather([datetime]$reportDay) {
- # Onsan-eup, Ulju-gun (KMA station 954). CIVIL forecast times are UTC.
- $url = 'https://www.7timer.info/bin/api.pl?lon=129.360&lat=35.431&product=civil&output=json'
- $conditions = [ordered]@{
-  tsrain='뇌우'; ts='뇌우'; rainsnow='비 또는 눈'; snow='눈'; lightsnow='눈'
-  rain='비'; lightrain='비'; oshower='소나기'; ishower='소나기'; windy='강풍'
-  humid='안개'; cloudy='흐림'; mcloudy='구름 많음'; pcloudy='구름 조금'; clear='맑음'
+function Get-HalfDayWeather([hashtable]$weatherByHour, [int]$firstHour) {
+ $conditions = @(foreach ($hour in $firstHour..($firstHour + 11)) { $weatherByHour[$hour] })
+ if ($conditions.Count -ne 12 -or $conditions -contains $null) { return '' }
+ $rainHours = 0
+ $snowHours = 0
+ foreach ($condition in $conditions) {
+  if ($condition -eq '뇌우') { return '뇌우' }
+  if ($condition -eq '비') { $rainHours++ }
+  if ($condition -eq '눈') { $snowHours++ }
  }
+ $wetHours = $rainHours + $snowHours
+ if ($wetHours) {
+  $wet = if ($rainHours -and $snowHours) { '비·눈' } elseif ($rainHours) { '비' } else { '눈' }
+  if ($wetHours -le 3) { return '한때 '+$wet }
+  return $wet
+ }
+ return ($conditions | Group-Object | Sort-Object @{Expression='Count';Descending=$true},Name | Select-Object -First 1).Name
+}
+
+function Format-ReportWeather($forecast, [datetime]$reportDay) {
+ $times = @($forecast.hourly.time)
+ $codes = @($forecast.hourly.weather_code)
+ if ($forecast.utc_offset_seconds -ne 32400 -or $times.Count -ne $codes.Count) { return $null }
+ $day = $reportDay.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+ $hours = @{}
+ for ($i = 0; $i -lt $times.Count; $i++) {
+  if ([string]$times[$i] -notmatch "^$($day)T([01][0-9]|2[0-3]):00$") { continue }
+  $hour = [int]$Matches[1]
+  $hours[$hour] = switch -Regex ([string]$codes[$i]) {
+   '^[01]$' { '맑음' }
+   '^2$' { '구름 많음' }
+   '^3$' { '흐림' }
+   '^(45|48)$' { '안개' }
+   '^(51|53|55|56|57|61|63|65|66|67|80|81|82)$' { '비' }
+   '^(71|73|75|77|85|86)$' { '눈' }
+   '^(95|96|97|99)$' { '뇌우' }
+  }
+ }
+ $morning = Get-HalfDayWeather $hours 0
+ $afternoon = Get-HalfDayWeather $hours 12
+ if (!$morning -and !$afternoon) { return $null }
+ if ($morning -eq $afternoon -and $morning -notlike '한때 *') { return $morning }
+ return ('오전 {0}·오후 {1}' -f $(if($morning){$morning}else{'확인 필요'}), $(if($afternoon){$afternoon}else{'확인 필요'}))
+}
+
+function Get-ReportWeather([datetime]$reportDay) {
+ # Use hourly forecasts for Onsan-eup at Korea local time, including dates after long weekends.
+ $url = 'https://api.open-meteo.com/v1/forecast?latitude=35.431&longitude=129.360&hourly=weather_code&forecast_days=8&timezone=Asia%2FSeoul'
  try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
   $forecast = Invoke-RestMethod -Uri $url -TimeoutSec 5 -ErrorAction Stop
-  $culture = [Globalization.CultureInfo]::InvariantCulture
-  $styles = [Globalization.DateTimeStyles]'AssumeUniversal,AdjustToUniversal'
-  $start = [datetime]::ParseExact([string]$forecast.init, 'yyyyMMddHH', $culture, $styles)
-  if ($start -lt [datetime]::UtcNow.AddDays(-2)) { return $null }
-  $korea = [TimeZoneInfo]::FindSystemTimeZoneById('Korea Standard Time')
-  $found = @{}
-  foreach ($point in $forecast.dataseries) {
-   $hours = 0
-   if (![int]::TryParse([string]$point.timepoint, [ref]$hours) -or $hours -lt 0 -or $hours -gt 192) { continue }
-   $local = [TimeZoneInfo]::ConvertTimeFromUtc($start.AddHours($hours), $korea)
-   if ($local.Date -eq $reportDay.Date) {
-    $condition = [string]$point.weather -replace '(day|night)$', ''
-    if ($conditions.Contains($condition)) { $found[$condition] = $true }
-   }
-  }
-  foreach ($condition in $conditions.Keys) {
-   if ($found.ContainsKey($condition)) { return $conditions[$condition] }
-  }
+  return (Format-ReportWeather $forecast $reportDay)
  } catch { return $null }
- return $null
 }
 
 function Update-ReportDates($sheet) {
@@ -455,7 +477,8 @@ function Update-ReportDates($sheet) {
  $weatherField = [regex]'(날씨\s*:[ \t]*)[^\r\n]*'
  $weather = $forecastWeather
  if ($weather) { $weather += '(예보)' }
- elseif ($updatedHeader -cne $headerText -or !$weatherField.IsMatch($updatedHeader)) { $weather = '확인 필요' }
+ elseif ($updatedHeader -cne $headerText -or !$weatherField.IsMatch($updatedHeader) -or
+         $weatherField.Match($updatedHeader).Value -match '\(예보\)\s*$') { $weather = '확인 필요' }
  if ($weather) {
   if ($weatherField.IsMatch($updatedHeader)) {
    $updatedHeader = $weatherField.Replace($updatedHeader, '${1}'+$weather, 1)
@@ -463,7 +486,7 @@ function Update-ReportDates($sheet) {
    $updatedHeader += '  날씨: '+$weather
   }
  }
- Add-DateChange $header $updatedHeader
+ Add-DateChange $header $updatedHeader -FitText:([bool]$header.MergeCells -and $weather -like '오전 *')
  Add-DateChange $todaySection ($shortDate.Replace([string]$todaySection.Value2, $date.ToString('MM월 dd일', $locale), 1))
  Add-DateChange $nextSection ($shortDate.Replace([string]$nextSection.Value2, $planDate.ToString('MM월 dd일', $locale), 1))
 }
@@ -536,6 +559,7 @@ try {
    foreach ($change in $changes) {
     if ($change.ForceText) { $change.Cell.Value2 = "'"+$change.Text }
     else { $change.Cell.Value2 = $change.Text }
+    if ($change.FitText) { $change.Cell.MergeArea.ShrinkToFit = $true }
    }
    foreach ($cell in $linkedDates) { [void]$cell.Calculate() }
    if ($canSave -and ($changes.Count -or $linkedDates.Count)) { $opened.Save() }
@@ -731,7 +755,7 @@ foreach ($workForm in $workForms) {
  $button.Tag = $workForm
  $button.AccessibleDescription = $workForm.Title+' 열기'
  $workTip = $workForm.Title+' 열기 · 우클릭으로 새 사본 만들기'
- if ($workForm.Key -ne 'jsa') { $workTip += [Environment]::NewLine+'날씨: 온산읍 예보 (7Timer! / NOAA GFS)' }
+ if ($workForm.Key -ne 'jsa') { $workTip += [Environment]::NewLine+'날씨: 온산읍 오전·오후 예보 (Open-Meteo)' }
  $tooltips.SetToolTip($button, $workTip)
  $button.Add_Click({ param($sender,$eventArgs) Open-WorkForm $sender.Tag })
  $section = if ($isJsa) { 'safety' } else { 'reports' }
@@ -3973,7 +3997,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.9'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.10'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
