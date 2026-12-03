@@ -321,6 +321,59 @@ function Get-WorkFormDirectory($workForm) {
  return Join-Path $workRoot $workForm.Label
 }
 
+function Get-PersonalDownloadDirectories {
+ $directories = @(
+  try {
+   $downloads = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction Stop).'{374DE290-123F-4565-9164-39C4925E467B}'
+   if ($downloads) { [Environment]::ExpandEnvironmentVariables($downloads) }
+  } catch {}
+  Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads'
+  [Environment]::GetFolderPath('DesktopDirectory')
+ )
+ $directories | Select-Object -Unique | Where-Object { [IO.Directory]::Exists($_) }
+}
+
+function Get-EquipmentPlanTemplate([switch]$Choose) {
+ $templateFolder = Join-Path $root 'CustomWorkTemplates'
+ $path = Join-Path $templateFolder 'equipment-plan.xlsx'
+ if (!$Choose -and [IO.File]::Exists($path)) { return $path }
+ $directories = @(Get-PersonalDownloadDirectories)
+ $source = ''
+ if (!$Choose) {
+  $downloaded = @(foreach ($directory in $directories) {
+   Get-ChildItem -LiteralPath $directory -Filter '장비사용계획서*.xlsx' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^장비사용계획서(?: ?\(\d+\))?\.xlsx$' }
+  })
+  $source = ($downloaded | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).FullName
+ }
+ if (!$source) {
+  $picker = New-Object Windows.Forms.OpenFileDialog
+  try {
+   $picker.Title = '장비사용계획서로 사용할 원본 Excel 선택'
+   $picker.Filter = 'Excel 통합문서 (*.xlsx)|*.xlsx'
+   if ($directories.Count) { $picker.InitialDirectory = $directories[0] }
+   if ($picker.ShowDialog($form) -ne 'OK') { return }
+   $source = $picker.FileName
+  } finally { $picker.Dispose() }
+ }
+ if ([IO.Path]::GetExtension($source) -ine '.xlsx') { throw '장비사용계획서에 사용할 .xlsx 파일을 선택하세요.' }
+ if ($source -ieq $path) { return $path }
+ [void][IO.Directory]::CreateDirectory($templateFolder)
+ $stage = Join-Path $templateFolder ([guid]::NewGuid().ToString('N')+'.tmp')
+ try {
+  [IO.File]::Copy($source,$stage,$false)
+  [IO.File]::SetAttributes($stage,[IO.FileAttributes]::Normal)
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $archive = [IO.Compression.ZipFile]::OpenRead($stage)
+  try {
+   if (!$archive.GetEntry('xl/workbook.xml')) { throw '선택한 파일에서 Excel 통합문서를 찾을 수 없습니다.' }
+  } finally { $archive.Dispose() }
+  if ([IO.File]::Exists($path)) { [IO.File]::Replace($stage,$path,[NullString]::Value) }
+  else { [IO.File]::Move($stage,$path) }
+ } finally { if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) } }
+ return $path
+}
+
 function Get-LunarHolidayDate($calendar, [int]$year, [int]$month, [int]$day) {
  $leapMonth = $calendar.GetLeapMonth($year)
  if ($leapMonth -gt 0 -and $leapMonth -le $month) { $month++ }
@@ -476,9 +529,8 @@ function Update-ReportDates($sheet) {
  $updatedHeader = $datePrefix.Replace($headerText, $date.ToString('yyyy년 MM월 dd일 dddd', $locale), 1)
  $weatherField = [regex]'(날씨\s*:[ \t]*)[^\r\n]*'
  $weather = $forecastWeather
- if ($weather) { $weather += '(예보)' }
- elseif ($updatedHeader -cne $headerText -or !$weatherField.IsMatch($updatedHeader) -or
-         $weatherField.Match($updatedHeader).Value -match '\(예보\)\s*$') { $weather = '확인 필요' }
+ if (!$weather -and ($updatedHeader -cne $headerText -or !$weatherField.IsMatch($updatedHeader) -or
+                    $weatherField.Match($updatedHeader).Value -match '\(예보\)\s*$')) { $weather = '확인 필요' }
  if ($weather) {
   if ($weatherField.IsMatch($updatedHeader)) {
    $updatedHeader = $weatherField.Replace($updatedHeader, '${1}'+$weather, 1)
@@ -520,7 +572,7 @@ $excel = $null
 $created = $false
 $failures = [Collections.Generic.List[string]]::new()
 try {
- $forecastWeather = if ($jobs | Where-Object Key -ne 'jsa') { Get-ReportWeather $date }
+ $forecastWeather = if ($jobs | Where-Object { $_.Key -in @('unit-price','construction') }) { Get-ReportWeather $date }
  try { $excel = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application') } catch {}
  if ($excel -and !$excel.Visible) {
   [void][Runtime.InteropServices.Marshal]::ReleaseComObject($excel)
@@ -554,6 +606,7 @@ try {
     'unit-price'   { Update-ReportDates ($opened.Worksheets.Item('단가')) }
     'construction' { Update-ReportDates ($opened.Worksheets.Item('공사')) }
     'jsa'          { Update-JsaDates $opened }
+    'equipment-plan' { }
     default        { throw '지원하지 않는 업무 양식입니다.' }
    }
    foreach ($change in $changes) {
@@ -647,6 +700,10 @@ function Get-WorkFormJob($workForm,[datetime]$reportDate,[switch]$NewCopy,[strin
    return [pscustomobject]@{ Path=$document.FullName; Key=$workForm.Key; Source='' }
   }
   $template = $CustomTemplate
+ if (!$template -and $workForm.Key -eq 'equipment-plan') {
+  $template = Get-EquipmentPlanTemplate
+  if (!$template) { return }
+ }
   if (!$template) {
    $template = Join-Path (Join-Path $folder 'Templates') ($workForm.Key+'.xlsx')
    if (!$NewCopy) {
@@ -662,7 +719,7 @@ function Get-WorkFormJob($workForm,[datetime]$reportDate,[switch]$NewCopy,[strin
   return [pscustomobject]@{ Path=$path; Key=$workForm.Key; Source=$template }
 }
 
-function Open-WorkForm($workForm, [switch]$NewCopy, [switch]$OpenFolder) {
+function Open-WorkForm($workForm, [switch]$NewCopy, [switch]$OpenFolder, [switch]$RegisterTemplate) {
  try {
   if ($OpenFolder) {
    $directory = Get-WorkFormDirectory $workForm
@@ -670,9 +727,15 @@ function Open-WorkForm($workForm, [switch]$NewCopy, [switch]$OpenFolder) {
    Start-Process -FilePath $directory -ErrorAction Stop
    return
   }
+  $template = ''
+  if ($RegisterTemplate) {
+   $template = Get-EquipmentPlanTemplate -Choose
+   if (!$template) { return }
+   $NewCopy = $true
+  }
   $dates = Get-WorkFormDates
-  $job = Get-WorkFormJob $workForm $dates.Work -NewCopy:$NewCopy
-  Open-DatedWorkForms @($job) $dates.Work $dates.Plan
+  $job = Get-WorkFormJob $workForm $dates.Work -NewCopy:$NewCopy -CustomTemplate $template
+  if ($job) { Open-DatedWorkForms @($job) $dates.Work $dates.Plan }
  } catch {
   [void][Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, $workForm.Title)
  }
@@ -741,24 +804,28 @@ $lookupButton.Add_Click({$lookupMenu.Show($lookupButton,0,$lookupButton.Height)}
 $workForms = @(
  [pscustomobject]@{ Label='단가'; Title='단가작업일보'; Key='unit-price'; Glyph=0xE9F9 },
  [pscustomobject]@{ Label='공사'; Title='공사일보'; Key='construction'; Glyph=0xE8A5 },
- [pscustomobject]@{ Label='JSA'; Title='JSA'; Key='jsa'; Glyph=0xE9D9 }
+ [pscustomobject]@{ Label='JSA'; Title='JSA'; Key='jsa'; Glyph=0xE9D9 },
+ [pscustomobject]@{ Label='장비사용계획서'; Title='장비사용계획서'; Key='equipment-plan'; Glyph=0xE8B7 }
 )
 $workButtonX = 7
 $gptHelper = Join-Path $folder 'JsaPhoto.ps1'
 if ([IO.File]::Exists($gptHelper)) { . $gptHelper }
 foreach ($workForm in $workForms) {
  $isJsa = $workForm.Key -eq 'jsa'
- $group = if ($isJsa) { $safetyGroup } else { $reportGroup }
+ $isEquipmentPlan = $workForm.Key -eq 'equipment-plan'
+ $isSafetyDocument = $isJsa -or $isEquipmentPlan
+ $group = if ($isSafetyDocument) { $safetyGroup } else { $reportGroup }
  $button = New-RibbonItem $workForm.Label $workForm.Glyph $group
- $button.SetBounds($(if($isJsa){7}else{$workButtonX}),24,54,26)
+ if ($isEquipmentPlan) { $button.SetBounds(181,24,$button.Width,26) }
+ else { $button.SetBounds($(if($isJsa){7}else{$workButtonX}),24,54,26) }
  if ($isJsa) { $button.BackColor = '#D9E7FA' }
  $button.Tag = $workForm
  $button.AccessibleDescription = $workForm.Title+' 열기'
  $workTip = $workForm.Title+' 열기 · 우클릭으로 새 사본 만들기'
- if ($workForm.Key -ne 'jsa') { $workTip += [Environment]::NewLine+'날씨: 온산읍 오전·오후 예보 (Open-Meteo)' }
+ if (!$isSafetyDocument) { $workTip += [Environment]::NewLine+'날씨: 온산읍 오전·오후 예보 (Open-Meteo)' }
  $tooltips.SetToolTip($button, $workTip)
  $button.Add_Click({ param($sender,$eventArgs) Open-WorkForm $sender.Tag })
- $section = if ($isJsa) { 'safety' } else { 'reports' }
+ $section = if ($isSafetyDocument) { 'safety' } else { 'reports' }
  Register-RibbonTool $workForm.Key $section $workForm.Title $button { param($tool) Open-WorkForm $tool.Button.Tag }
 
  $menu = New-Object Windows.Forms.ContextMenuStrip
@@ -772,6 +839,11 @@ foreach ($workForm in $workForms) {
  $folderItem.Tag = $workForm
  $folderItem.Add_Click({ param($sender,$eventArgs) Open-WorkForm $sender.Tag -OpenFolder })
  $button.ContextMenuStrip = $menu
+ if ($isEquipmentPlan) {
+  $registerItem = $menu.Items.Add('기본 장비사용계획서 바꾸기')
+  $registerItem.Tag = $workForm
+  $registerItem.Add_Click({ param($sender,$eventArgs) Open-WorkForm $sender.Tag -RegisterTemplate })
+ }
  if ($isJsa) {
   $menu.Items.Add('허가서 · JSA 나란히 보기 및 대조').Add_Click({ Show-PermitJsaPanel })
   $menu.Items.Add('참여자 명단 불러오기').Add_Click({ Show-JsaCrew })
@@ -2074,9 +2146,10 @@ function Show-RibbonEditor {
 
 function Show-WorkBundle([string]$preferred = '') {
  $dates = Get-WorkFormDates
- $dialog = New-WorkLookupDialog '다음 근무일 양식 준비' 580 260
+ $extraHeight = 34 * [Math]::Max(0,$workForms.Count-3)
+ $dialog = New-WorkLookupDialog '다음 근무일 양식 준비' 580 (260+$extraHeight)
  [void](New-WorkStatus $dialog 14 ('작업일 '+$dates.Work.ToString('yyyy-MM-dd')+'   ·   명일 계획 '+$dates.Plan.ToString('yyyy-MM-dd')))
- $status = New-WorkStatus $dialog 166 '필요한 양식과 사용할 서식을 선택하세요.'
+ $status = New-WorkStatus $dialog (166+$extraHeight) '필요한 양식과 사용할 서식을 선택하세요.'
  $records = @()
  try { $records = Load-Json (Join-Path $root 'work-templates.vault') $null }
  catch { $status.Text = '등록한 양식 목록을 읽지 못했습니다. 기본 양식을 사용할 수 있습니다.' }
@@ -2085,7 +2158,7 @@ function Show-WorkBundle([string]$preferred = '') {
   $y = 54+$i*34
   $check = New-Object Windows.Forms.CheckBox
   $check.Text = $descriptor.Title
-  $check.Checked = !$preferred -or $descriptor.Key -eq $preferred
+  $check.Checked = $descriptor.Key -eq $preferred -or (!$preferred -and $descriptor.Key -ne 'equipment-plan')
   $check.SetBounds(12,$y,143,26)
   $dialog.Controls.Add($check)
   $combo = New-WorkCombo $dialog 163 $y 399 ($descriptor.Title+'에 사용할 서식')
@@ -2098,9 +2171,9 @@ function Show-WorkBundle([string]$preferred = '') {
  $openFiles = New-Object Windows.Forms.CheckBox
  $openFiles.Text = '준비한 파일을 Excel에서 열기'
  $openFiles.Checked = $true
- $openFiles.SetBounds(12,213,282,27)
+ $openFiles.SetBounds(12,(213+$extraHeight),282,27)
  $dialog.Controls.Add($openFiles)
- $prepare = New-Button '선택한 양식 준비' $dialog 412 209 150 32 '#D9E7FA'
+ $prepare = New-Button '선택한 양식 준비' $dialog 412 (209+$extraHeight) 150 32 '#D9E7FA'
  $prepare.Add_Click({
   try {
    $jobs = @(foreach ($row in $controls) {
@@ -2153,7 +2226,7 @@ function Show-NamedWorkTemplates {
    $descriptor = $workForms[$kind.SelectedIndex]
    $snapshot = [PmbWorkbookComparison]::ReadValues($picker.FileName)
    $entries = @(Get-WorkDocumentEntries $snapshot | Where-Object Kind -eq $descriptor.Label)
-   if (!$entries.Count) { throw '선택한 종류의 표준 양식 셀을 찾을 수 없습니다.' }
+   if (!$entries.Count -and $descriptor.Key -ne 'equipment-plan') { throw '선택한 종류의 표준 양식 셀을 찾을 수 없습니다.' }
    if ($descriptor.Key -eq 'jsa' -and '일반JSA' -notin @(Get-JsaSheets $snapshot)) {
     throw '날짜를 연결할 일반JSA 시트가 포함된 양식을 선택하세요.'
    }
@@ -3045,7 +3118,7 @@ function Show-WorkDocumentSearch {
  $type.DropDownStyle = 'DropDownList'
  $type.AccessibleName = '문서 종류'
  $type.SetBounds(314,12,98,24)
- $type.Items.AddRange([object[]]@('전체','JSA','공사','단가'))
+ $type.Items.AddRange([object[]]@('전체','JSA','공사','단가','장비사용계획서'))
  $type.SelectedIndex = 0
  $dialog.Controls.Add($type)
  $find = New-Button '검색' $dialog 420 10 68 26 '#D9E7FA'
@@ -3225,16 +3298,7 @@ function Read-DepartmentRoster([string]$path) {
 }
 
 function Find-DownloadedDepartmentRoster {
- $folders = @(
-  try {
-   $downloads = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction Stop).'{374DE290-123F-4565-9164-39C4925E467B}'
-   if ($downloads) { [Environment]::ExpandEnvironmentVariables($downloads) }
-  } catch {}
-  Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads'
-  [Environment]::GetFolderPath('DesktopDirectory')
- )
- foreach ($directory in ($folders | Select-Object -Unique)) {
-  if (![IO.Directory]::Exists($directory)) { continue }
+ foreach ($directory in (Get-PersonalDownloadDirectories)) {
   Get-ChildItem -LiteralPath $directory -Filter '토건_부서_담당자*.csv' -File -ErrorAction SilentlyContinue |
    Where-Object { $_.Name -match '^토건_부서_담당자(?: ?\(\d+\))?\.csv$' }
  }
@@ -3997,7 +4061,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.10'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.11'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
