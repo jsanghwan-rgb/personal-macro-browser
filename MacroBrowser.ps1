@@ -568,6 +568,28 @@ function Update-JsaDates($book) {
  }
 }
 
+function Update-EquipmentPlanDate($book) {
+ $cover = $book.Worksheets.Item('표지')
+ if (([string]$cover.Range('B18').Value2 -replace '\s+', '') -ne '작업일자') {
+  throw '장비사용계획서 표지에서 작업일자 칸을 찾을 수 없습니다.'
+ }
+ $dateText = $date.ToString('yyyy.MM.dd', $locale)
+ Add-DateChange ($cover.Range('D18')) $dateText -ForceText
+ $linkedAddresses = @{
+  '1.작업개요' = 'B5'
+  '8.작업지휘자 지정 및 특별안전보건교육' = 'C12'
+ }
+ foreach ($sheet in $book.Worksheets) {
+  $address = $linkedAddresses[$sheet.Name]
+  if (!$address) { continue }
+  $linked = $sheet.Range($address)
+  $formula = ([string]$linked.Formula).Replace("'",'').Replace('$','')
+  if ($linked.HasFormula -and $formula -eq '=표지!D18' -and [string]$linked.Value2 -cne $dateText) {
+   $linkedDates.Add($linked)
+  }
+ }
+}
+
 $excel = $null
 $created = $false
 $failures = [Collections.Generic.List[string]]::new()
@@ -606,7 +628,7 @@ try {
     'unit-price'   { Update-ReportDates ($opened.Worksheets.Item('단가')) }
     'construction' { Update-ReportDates ($opened.Worksheets.Item('공사')) }
     'jsa'          { Update-JsaDates $opened }
-    'equipment-plan' { }
+    'equipment-plan' { Update-EquipmentPlanDate $opened }
     default        { throw '지원하지 않는 업무 양식입니다.' }
    }
    foreach ($change in $changes) {
@@ -4061,7 +4083,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.11'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.12'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
