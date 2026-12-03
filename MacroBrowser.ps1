@@ -11,6 +11,7 @@ trap {
 $folder=Join-Path $root 'App'
 $macroFile=Join-Path $root 'macros.vault'
 $phraseFile=Join-Path $root 'phrases.vault'
+$permitHistoryFile=Join-Path $root 'permit-field-history.vault'
 $zoomFile=Join-Path $root 'site-zoom.vault'
 $profileFile=Join-Path $root 'profile.vault'
 $settingsFile=Join-Path $root 'settings.json'
@@ -1063,6 +1064,7 @@ $script:gptInitializing = $false
 $script:gptPendingUrl = ''
 $script:homeHtml=''
 $script:desktopPageViewport = $false
+$script:permitHistory = $null
 function Convert-Url([string]$s){$s=$s.Trim();if($s -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://'){$s='https://'+$s};$u=$null;if(-not[Uri]::TryCreate($s,[UriKind]::Absolute,[ref]$u)-or$u.Scheme -notin @('https','http')){throw '웹 주소를 확인하세요.'};return $u.AbsoluteUri}
 
 function Resize-BrowserCanvas {
@@ -1163,6 +1165,219 @@ $browserWheelScript = @'
 })();
 '@
 
+$permitHistoryScript = @'
+(() => {
+  'use strict';
+  const channel = 'pmb-permit-history';
+  const origin = 'https://she-p.koreazinc.co.kr';
+  if (location.origin !== origin || !window.chrome?.webview) return;
+  try { if (window.top.location.origin !== origin) return; } catch { return; }
+
+  const webview = window.chrome.webview;
+  const inputTypes = /^(text|search|email|tel|url|number|date|time|datetime-local|month|week)$/;
+  const privateField = /비밀번호|비번|패스워드|주민등록|외국인등록|생년월일|인증번호|계좌번호|카드번호|password|passwd|passcode|otp|token|secret|creditcard|birthdate|dateofbirth|socialsecurity/i;
+  const normalize = value => String(value ?? '').normalize('NFKC').toLowerCase().replace(/[^a-z0-9가-힣]/g, '').replace(/필수(?:입력)?$/, '');
+  const dialogSelector = 'dialog,[role=dialog],[aria-modal=true],.el-dialog,.ant-modal,.modal.show';
+  const labelsSelector = 'label,th,dt,span,strong,b,p,div,td,h1,h2,h3,h4';
+  const labelText = node => normalize(node?.textContent);
+  const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+  const fieldValue = field => String(field.value ?? field.textContent ?? '');
+  let active = null, popup = null, list = null, highlighted = -1, values = [], requested = '', sequence = 0;
+  let composing = false;
+  const documentKey = globalThis.crypto.randomUUID();
+
+  function identify(field) {
+    if (!(field instanceof HTMLElement) || !field.matches('input,textarea,[contenteditable=true][role=textbox]') ||
+        (field instanceof HTMLInputElement && !inputTypes.test(field.type)) ||
+        field.matches(':disabled,[readonly],[aria-readonly=true],[aria-disabled=true]') || !visible(field)) return '';
+    const scope = field.closest(dialogSelector) || document.body;
+    if (!scope) return '';
+    const labels = [...scope.querySelectorAll(labelsSelector)].flatMap(node => {
+      const text = node.textContent.trim();
+      if (!text || text.length > 45 || node.querySelector('input,textarea,select,[contenteditable],button')) return [];
+      const key = normalize(text);
+      if (!/[가-힣]/.test(key) || !visible(node) || [...node.children].some(child => labelText(child) === key)) return [];
+      return [{ node, key }];
+    });
+    const keys = new Set(labels.map(label => label.key));
+    if (![...keys].some(key => /^작업허가서(?:작성정보|작성|상세|등록|신규등록)$/.test(key)) &&
+        !(keys.has('작업공정명') && (keys.has('작업일자') || keys.has('허가번호')))) return '';
+
+    const idLabels = (field.getAttribute('aria-labelledby') || '').split(/\s+/)
+      .map(id => labelText(document.getElementById(id))).filter(Boolean);
+    const direct = [...Array.from(field.labels || [], labelText), ...idLabels, normalize(field.getAttribute('aria-label'))].filter(Boolean);
+    const box = field.getBoundingClientRect();
+    const middle = (box.top + box.bottom) / 2;
+    const nearby = labels.filter(item => !field.contains(item.node)).map(item => ({ ...item, box: item.node.getBoundingClientRect() }));
+    const adjacent = nearby.filter(item => item.box.right <= box.left + 2 &&
+        box.left - item.box.right <= 620 && item.box.top - 4 <= middle && item.box.bottom + 4 >= middle)
+      .sort((a, b) => b.box.right - a.box.right)[0]?.key;
+    const above = nearby.filter(item => item.node.matches('label,th,dt,.el-form-item__label,.ant-form-item-label') &&
+        item.box.bottom <= box.top && box.top - item.box.bottom < 96 &&
+        item.box.left < box.right && item.box.right > box.left)
+      .sort((a, b) => b.box.bottom - a.box.bottom)[0]?.key;
+    const placeholder = normalize(field.getAttribute('placeholder'));
+    const property = normalize(field.name || (/^(?:el-id-|:r|mui-|radix-|\d+$)/i.test(field.id) ? '' : field.id));
+    const metadata = [...direct, adjacent, above, placeholder, property, normalize(field.autocomplete)].filter(Boolean);
+    if (metadata.some(item => privateField.test(item) || /^(?:onetimecode|currentpassword|newpassword|ccnumber|cccsc|pin)$/.test(item))) return '';
+    const key = [...direct, adjacent, above, placeholder, property].find(item => item &&
+      item.length <= 120 && !/^(?:필수|입력|입력하세요|선택|선택하세요|검색|select|search|required)$/.test(item));
+    return key || '';
+  }
+
+  function send(operation, field, value, id) {
+    if (value.length <= 500) webview.postMessage(`${channel}:` + JSON.stringify({ operation, field, value, id }));
+  }
+
+  function clearPopup() {
+    values = [];
+    highlighted = -1;
+    if (popup) popup.hidden = true;
+  }
+
+  function positionPopup() {
+    if (!active || !popup || popup.hidden) return;
+    const box = active.target.getBoundingClientRect();
+    if (!active.target.isConnected || box.bottom < 0 || box.top > innerHeight || box.right < 0 || box.left > innerWidth) {
+      clearPopup();
+      return;
+    }
+    const width = Math.min(420, Math.max(230, box.width), innerWidth - 12);
+    const below = innerHeight - box.bottom - 10, above = box.top - 10;
+    const goAbove = below < list.scrollHeight + 8 && above > below;
+    list.style.maxHeight = `${Math.max(0, goAbove ? above : below)}px`;
+    Object.assign(popup.style, {
+      width: `${width}px`, left: `${Math.max(6, Math.min(box.left, innerWidth - width - 6))}px`,
+      top: `${goAbove ? Math.max(6, box.top - popup.offsetHeight - 4) : box.bottom + 4}px`
+    });
+  }
+
+  function showPopup(items) {
+    clearPopup();
+    const maxLength = active.target.maxLength;
+    values = items.filter(value => typeof value === 'string' && !(maxLength >= 0 && value.length > maxLength)).slice(0, 6);
+    if (!values.length) return;
+    if (!popup) {
+      popup = document.createElement('div');
+      Object.assign(popup.style, { position:'fixed', zIndex:'2147483647' });
+      const shadow = popup.attachShadow({ mode:'open' });
+      const style = document.createElement('style');
+      style.textContent = 'div{box-sizing:border-box;overflow:auto;padding:4px;background:#fff;border:1px solid #d7e1ea;border-radius:8px;box-shadow:0 8px 22px #152d5230}button{display:block;box-sizing:border-box;width:100%;border:0;border-radius:5px;padding:8px 10px;text-align:left;color:#203246;background:#fff;font:14px "Malgun Gothic",system-ui,sans-serif;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}button:hover,button[aria-selected=true]{background:#e9f2ff}';
+      list = document.createElement('div');
+      list.setAttribute('role','listbox');
+      list.setAttribute('aria-label','이전 입력 문구');
+      shadow.append(style,list);
+    }
+    const container = active.target.closest('dialog[open]') || document.documentElement;
+    if (popup.parentElement !== container) container.append(popup);
+    list.style.maxHeight = '';
+    list.replaceChildren(...values.map((value,index) => {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.tabIndex = -1;
+      row.textContent = value;
+      row.title = value;
+      row.setAttribute('role','option');
+      row.setAttribute('aria-selected','false');
+      row.addEventListener('pointerdown', event => event.preventDefault());
+      row.addEventListener('click', event => { if (event.isTrusted) pick(index); });
+      return row;
+    }));
+    popup.hidden = false;
+    positionPopup();
+  }
+
+  function suggest() {
+    clearPopup();
+    requested = `${documentKey}-${++sequence}`;
+    send('query', active.key, fieldValue(active.target).trim(), requested);
+  }
+
+  function save() {
+    if (!active?.edited) return;
+    const value = fieldValue(active.target).trim();
+    if (value) send('save', active.key, value);
+    active.edited = false;
+  }
+
+  function pick(index) {
+    if (!active || !values[index]) return;
+    const { target } = active, value = values[index];
+    const setter = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement
+      ? Object.getOwnPropertyDescriptor(Object.getPrototypeOf(target),'value')?.set : null;
+    if (setter) setter.call(target,value);
+    else target.textContent = value;
+    active.edited = true;
+    save();
+    requested = '';
+    clearPopup();
+    target.dispatchEvent(new Event('input',{ bubbles:true, composed:true }));
+    target.dispatchEvent(new Event('change',{ bubbles:true }));
+  }
+
+  webview.addEventListener('message', event => {
+    const data = event.data;
+    if (data?.channel === channel && data.id === requested && Array.isArray(data.values) &&
+        active?.target === document.activeElement && !composing) showPopup(data.values);
+  });
+  document.addEventListener('focusin', event => {
+    if (!event.isTrusted) return;
+    const key = identify(event.target);
+    if (!key) return;
+    active = { target:event.target, key, edited:false };
+    composing = false;
+    active.target.setAttribute('autocomplete','off');
+    suggest();
+  }, true);
+  document.addEventListener('input', event => {
+    if (!event.isTrusted || event.target !== active?.target) return;
+    active.edited = true;
+    if (!event.isComposing && !composing) suggest();
+  }, true);
+  document.addEventListener('compositionstart', event => {
+    if (event.target === active?.target) { composing = true; requested = ''; clearPopup(); }
+  }, true);
+  document.addEventListener('compositionend', event => {
+    if (event.target === active?.target) { composing = false; suggest(); }
+  }, true);
+  document.addEventListener('focusout', event => {
+    if (event.target !== active?.target) return;
+    save();
+    active = null;
+    requested = '';
+    clearPopup();
+  }, true);
+  document.addEventListener('submit', save, true);
+  window.addEventListener('pagehide', save);
+  document.addEventListener('pointerup', event => {
+    if (event.isTrusted && event.target === active?.target && !composing && (!popup || popup.hidden)) suggest();
+  }, true);
+  document.addEventListener('keydown', event => {
+    if (!event.isTrusted || event.target !== active?.target || event.isComposing || composing || event.keyCode === 229) return;
+    if (event.key === 'Escape' && (requested || values.length)) {
+      requested = '';
+      if (values.length) { event.preventDefault(); event.stopPropagation(); }
+      clearPopup();
+      return;
+    }
+    if (values.length && !event.altKey && !event.ctrlKey && !event.metaKey && ['ArrowDown','ArrowUp'].includes(event.key)) {
+      event.preventDefault();
+      event.stopPropagation();
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      highlighted = highlighted < 0 ? (step > 0 ? 0 : values.length - 1) : (highlighted + step + values.length) % values.length;
+      Array.from(list.children).forEach((row,i) => row.setAttribute('aria-selected', String(i === highlighted)));
+      list.children[highlighted]?.scrollIntoView({ block:'nearest' });
+    } else if (event.key === 'Enter' && highlighted >= 0) {
+      event.preventDefault();
+      event.stopPropagation();
+      pick(highlighted);
+    } else if (event.key === 'Enter' && !(active.target instanceof HTMLTextAreaElement) && !active.target.isContentEditable) save();
+  }, true);
+  window.addEventListener('scroll', positionPopup, { capture:true, passive:true });
+  window.addEventListener('resize', positionPopup);
+})();
+'@
+
 $browserViewport.Add_SizeChanged({ Resize-BrowserCanvas })
 Resize-BrowserCanvas
 
@@ -1171,6 +1386,56 @@ function Find-BrowserView($sender) {
   $view = $page.Tag
   if ($view -eq $sender -or ($view.CoreWebView2 -and $view.CoreWebView2 -eq $sender)) { return $view }
  }
+}
+
+function Test-PermitHistoryOrigin([string]$url) {
+ $uri = $null
+ return ([Uri]::TryCreate($url,[UriKind]::Absolute,[ref]$uri) -and $uri.Scheme -eq 'https' -and
+         $uri.IsDefaultPort -and $uri.IdnHost -eq 'she-p.koreazinc.co.kr')
+}
+
+function Receive-PermitHistoryMessage($view,$sender,$message,[string]$text) {
+ if (!$view -or $text.Length -gt 4096 -or !(Test-PermitHistoryOrigin $message.Source) -or
+     !(Test-PermitHistoryOrigin ([string]$view.CoreWebView2.Source))) { return }
+ $prefix = 'pmb-permit-history:'
+ try { $request = ConvertFrom-Json ($text.Substring($prefix.Length)) -ErrorAction Stop } catch { return }
+ $key = $request.field
+ if ($key -isnot [string] -or $key -notmatch '^[a-z0-9가-힣_.:-]{1,120}$' -or
+     $key -match '비밀번호|비번|패스워드|주민등록|외국인등록|생년월일|인증번호|계좌번호|카드번호|password|passwd|passcode|otp|token|secret|creditcard|birthdate|dateofbirth|socialsecurity') { return }
+ if ($request.operation -cnotin @('query','save') -or $request.value -isnot [string] -or $request.value.Length -gt 500) { return }
+ $value = $request.value.Trim()
+ try {
+  if ($null -eq $script:permitHistory) { $script:permitHistory = Load-Json $permitHistoryFile $null }
+  if ($request.operation -ceq 'query') {
+   if ($request.id -isnot [string] -or $request.id -notmatch '^[a-z0-9-]{1,60}$') { return }
+   $needle = $value.Normalize([Text.NormalizationForm]::FormKC) -replace '\s+',''
+   $values = @(foreach ($entry in ($script:permitHistory | Where-Object Field -ceq $key)) {
+    $saved = [string]$entry.Text
+    $candidate = $saved.Normalize([Text.NormalizationForm]::FormKC) -replace '\s+',''
+    if ($saved -and $candidate.IndexOf($needle,[StringComparison]::OrdinalIgnoreCase) -ge 0) { $saved }
+   })
+   $reply = @{channel='pmb-permit-history'; id=$request.id; values=@($values | Select-Object -First 6)}
+   $sender.PostWebMessageAsJson((ConvertTo-Json -InputObject $reply -Depth 3 -Compress))
+   return
+  }
+  if (!$value -or [regex]::IsMatch($value,'[\x00-\x08\x0b\x0c\x0e-\x1f]')) { return }
+  if ($script:permitHistory.Count -and $script:permitHistory[0].Field -ceq $key -and
+      $script:permitHistory[0].Text -ceq $value) { return }
+  $count = 1
+  $updated = @(
+   [pscustomobject]@{Field=$key;Text=$value}
+   foreach ($entry in $script:permitHistory) {
+    if ($entry.Field -ceq $key) {
+     if ($entry.Text -ceq $value -or $count -ge 30) { continue }
+     $count++
+    }
+    $entry
+   }
+  )
+  $updated = @($updated | Select-Object -First 600)
+  Save-Json $permitHistoryFile $updated
+  $script:permitHistory = $updated
+ } catch { $tooltips.SetToolTip($fillButton,'작업허가서 입력 기록을 읽거나 저장할 수 없습니다.') }
 }
 
 function Get-ZoomHost([string]$url) {
@@ -1247,6 +1512,17 @@ function Register-BrowserTab($view) {
    catch { $frames.RemoveAt($i) }
   }
   $frames.Add($e.Frame)
+  $e.Frame.add_WebMessageReceived({
+   param($frame,$message)
+   try { $text = $message.TryGetWebMessageAsString() } catch { return }
+   if (!$text.StartsWith('pmb-permit-history:',[StringComparison]::Ordinal)) { return }
+   foreach ($tab in $tabs.Controls) {
+    if ($tab.Tag.Tag.PermitFrames.Contains($frame)) {
+     Receive-PermitHistoryMessage $tab.Tag $frame $message $text
+     return
+    }
+   }
+  })
  })
  $tabs.Controls.Add($page)
  Finish-RibbonList $tabs -KeepPosition
@@ -1346,14 +1622,18 @@ function Initialize-PrivateBrowserTab($view) {
  while (!$task.IsCompleted) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 15 }
  [void]$task.GetAwaiter().GetResult()
  $core = $view.CoreWebView2
- $task = $core.AddScriptToExecuteOnDocumentCreatedAsync($browserWheelScript)
+ $task = $core.AddScriptToExecuteOnDocumentCreatedAsync($browserWheelScript+[Environment]::NewLine+$permitHistoryScript)
  while (!$task.IsCompleted) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 15 }
  [void]$task.GetAwaiter().GetResult()
  $core.Settings.AreDefaultContextMenusEnabled = $true
  $core.add_WebMessageReceived({
   param($sender,$message)
-  if ($sender -ne $script:activeWeb.CoreWebView2) { return }
   try { $msg = $message.TryGetWebMessageAsString() } catch { return }
+  if ($msg.StartsWith('pmb-permit-history:',[StringComparison]::Ordinal)) {
+   Receive-PermitHistoryMessage (Find-BrowserView $sender) $sender $message $msg
+   return
+  }
+  if ($sender -ne $script:activeWeb.CoreWebView2) { return }
   if ($msg -match '^pmb-wheel:([xy]):(-?[0-9]{1,4})$') {
    Move-BrowserViewport $Matches[1] ([int]$Matches[2])
    return
@@ -4083,7 +4363,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.12'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.13'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
