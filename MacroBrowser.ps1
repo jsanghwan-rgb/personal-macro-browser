@@ -1185,6 +1185,7 @@ $permitHistoryScript = @'
   let active = null, popup = null, list = null, highlighted = -1, values = [], requested = '', sequence = 0;
   let composing = false;
   const documentKey = globalThis.crypto.randomUUID();
+  const graphemeSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter('ko') : null;
 
   function identify(field) {
     if (!(field instanceof HTMLElement) || !field.matches('input,textarea,[contenteditable=true][role=textbox]') ||
@@ -1252,6 +1253,14 @@ $permitHistoryScript = @'
     });
   }
 
+  function previewText(value) {
+    const text = value.replace(/\s+/g, ' ').trim();
+    const letters = graphemeSegmenter
+      ? Array.from(graphemeSegmenter.segment(text), part => part.segment)
+      : Array.from(text.normalize('NFC'));
+    return letters.length > 10 ? letters.slice(0, 9).join('') + '…' : text;
+  }
+
   function showPopup(items) {
     clearPopup();
     const maxLength = active.target.maxLength;
@@ -1275,7 +1284,7 @@ $permitHistoryScript = @'
       const row = document.createElement('button');
       row.type = 'button';
       row.tabIndex = -1;
-      row.textContent = value;
+      row.textContent = previewText(value);
       row.title = value;
       row.setAttribute('role','option');
       row.setAttribute('aria-selected','false');
@@ -1394,6 +1403,24 @@ function Test-PermitHistoryOrigin([string]$url) {
          $uri.IsDefaultPort -and $uri.IdnHost -eq 'she-p.koreazinc.co.kr')
 }
 
+function Test-PermitWorkPhraseField([string]$field) {
+ return ($field -match '작업|공사|공정|설비|정비|조치|위험|안전|내용|사항|비고|메모|업무|부서|장소|구역|위치|회사|업체|job|work|process|task|location|department|company|contractor|description|remarks|notes' -and
+         $field -notmatch '일자|날짜|일시|시간|기간|작업일$|번호|연락|전화|이메일|명단|성명|이름|책임자|담당자|관리자|감독자|서명|작성자|신청인|인원|date|time|phone|email|contact|signature')
+}
+
+function Add-PermitPhraseToPalette([string]$text) {
+ foreach ($phrase in $script:phrases) {
+  if (([string]$phrase.Text).Trim() -eq $text) { return }
+ }
+ $title = [Globalization.StringInfo]::new(($text -replace '\s+',' ').Trim())
+ $name = if ($title.LengthInTextElements -gt 32) { $title.SubstringByTextElements(0,31)+'…' } else { $title.String }
+ $item = [pscustomobject]@{Name=$name;Text=$text;Pinned=$false;LastUsed=[datetime]::UtcNow.Ticks}
+ $updated = @($script:phrases) + @($item)
+ Save-Json $phraseFile $updated
+ $script:phrases = $updated
+ if ($palette.Visible) { Render-Phrases }
+}
+
 function Receive-PermitHistoryMessage($view,$sender,$message,[string]$text) {
  if (!$view -or $text.Length -gt 4096 -or !(Test-PermitHistoryOrigin $message.Source) -or
      !(Test-PermitHistoryOrigin ([string]$view.CoreWebView2.Source))) { return }
@@ -1419,11 +1446,27 @@ function Receive-PermitHistoryMessage($view,$sender,$message,[string]$text) {
    return
   }
   if (!$value -or [regex]::IsMatch($value,'[\x00-\x08\x0b\x0c\x0e-\x1f]')) { return }
-  if ($script:permitHistory.Count -and $script:permitHistory[0].Field -ceq $key -and
-      $script:permitHistory[0].Text -ceq $value) { return }
+  $sameText = @($script:permitHistory | Where-Object Text -ceq $value)
+  $previous = $sameText | Where-Object Field -ceq $key | Select-Object -First 1
+  $uses = 1
+  if ($previous) { $uses = [Math]::Min(3,1 + [Math]::Max(1,[int]$previous.Uses)) }
+  $paletteSaved = [bool]($sameText | Where-Object { $_.PaletteSaved } | Select-Object -First 1)
+  if (!$paletteSaved -and (Test-PermitWorkPhraseField $key) -and $value -match '[가-힣a-z]' -and
+      $value -notmatch '@|https?://|(?<!\d)0\d{1,2}[- .]?\d{3,4}[- .]?\d{4}(?!\d)') {
+   $totalUses = 1
+   foreach ($entry in $sameText) {
+    if (Test-PermitWorkPhraseField $entry.Field) { $totalUses += [Math]::Max(1,[int]$entry.Uses) }
+   }
+   if ($totalUses -ge 3) {
+    try {
+     Add-PermitPhraseToPalette $value
+     $paletteSaved = $true
+    } catch { $tooltips.SetToolTip($paletteButton,'자주 쓰는 문구를 팔레트에 저장할 수 없습니다.') }
+   }
+  }
   $count = 1
   $updated = @(
-   [pscustomobject]@{Field=$key;Text=$value}
+   [pscustomobject]@{Field=$key;Text=$value;Uses=$uses;PaletteSaved=$paletteSaved}
    foreach ($entry in $script:permitHistory) {
     if ($entry.Field -ceq $key) {
      if ($entry.Text -ceq $value -or $count -ge 30) { continue }
@@ -4363,7 +4406,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.13'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.14'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
