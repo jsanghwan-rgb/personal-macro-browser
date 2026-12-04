@@ -799,6 +799,11 @@ Register-RibbonTool 'fill' 'input' '자동완성' $fillButton { Fill-Profile }
 $settingsButton = New-RibbonItem '설정' 0xE713 $settingsGroup
 $settingsButton.SetBounds(7,24,63,26)
 $settingsMenu = New-Object Windows.Forms.ContextMenuStrip
+$settingsMenu.Items.Add('로그인 기억 탭 열기').Add_Click({
+ $currentUrl = [string]$script:activeWeb.Source
+ if (!(Test-LoginTabAddress $currentUrl)) { $currentUrl = '' }
+ Open-BrowserTab $currentUrl -RememberLogin
+})
 $settingsMenu.Items.Add('내 정보 설정').Add_Click({Edit-Profile})
 $settingsMenu.Items.Add('암호화 백업 내보내기').Add_Click({Export-Backup})
 $settingsMenu.Items.Add('암호화 백업 가져오기').Add_Click({Import-Backup})
@@ -1057,6 +1062,7 @@ $form.Controls.SetChildIndex($browserViewport, 0)
 $form.Controls.SetChildIndex($top, 1)
 $form.Controls.SetChildIndex($ribbon, 2)
 $webProfilePath=Join-Path $env:TEMP ('MacroBrowser-'+[Guid]::NewGuid().ToString('N'))
+$loginProfilePath=Join-Path $root 'LoginWebView'
 $script:activeWeb = $web
 $script:lastPrivateWeb = $web
 $script:gptWeb = $null
@@ -1515,6 +1521,7 @@ function Sync-BrowserTab($view) {
  $title = [string]$view.CoreWebView2.DocumentTitle
  if (!$title) { $title = Get-ZoomHost ([string]$view.Source) }
  if (!$title) { $title = '새 탭' }
+ if ($view.Tag.RememberLogin) { $title = '[로그인 기억] '+$title }
  $view.Tag.TitleButton.Text = $title
  $view.Tag.TitleButton.AccessibleName = $title
  $view.Tag.CloseButton.AccessibleName = "$title 탭 닫기"
@@ -1526,7 +1533,7 @@ function Sync-BrowserTab($view) {
  }
 }
 
-function Register-BrowserTab($view) {
+function Register-BrowserTab($view,[switch]$RememberLogin) {
  $page = New-Object Windows.Forms.Panel
  $page.Size = [Drawing.Size]::new(148,26)
  $page.Margin = [Windows.Forms.Padding]::new(0,1,4,1)
@@ -1544,7 +1551,7 @@ function Register-BrowserTab($view) {
  $tabClose.Tag = $view
  $tooltips.SetToolTip($tabClose,'새 탭 닫기')
  $tabClose.Add_Click({ param($sender,$eventArgs) Close-BrowserTab $sender.Tag })
- $view.Tag = @{Page=$page;TitleButton=$tabTitle;CloseButton=$tabClose;Position=[Drawing.Point]::Empty;ZoomHost='';Loading=$false;PermitFrames=[Collections.Generic.List[object]]::new()}
+ $view.Tag = @{Page=$page;TitleButton=$tabTitle;CloseButton=$tabClose;Position=[Drawing.Point]::Empty;ZoomHost='';Loading=$false;RememberLogin=$RememberLogin.IsPresent;PermitFrames=[Collections.Generic.List[object]]::new()}
  $view.CoreWebView2.add_FrameCreated({
   param($sender,$e)
   $current = Find-BrowserView $sender
@@ -1611,10 +1618,11 @@ function Set-ActiveWebView($view) {
   $script:activeWeb = $view
   $view.Show()
  }
- if ($view -ne $script:gptWeb) { $script:lastPrivateWeb = $view }
+ if ($view -ne $script:gptWeb -and !$view.Tag.RememberLogin) { $script:lastPrivateWeb = $view }
  foreach ($header in $tabs.Controls) {
-  $background = if ($header.Tag -eq $view) { '#D9E7FA' } else { '#E8EDF4' }
   $tabState = $header.Tag.Tag
+  $background = if ($tabState.RememberLogin) { if ($header.Tag -eq $view) { '#D4EEE1' } else { '#E6F3EC' } }
+                elseif ($header.Tag -eq $view) { '#D9E7FA' } else { '#E8EDF4' }
   $tabState.TitleButton.BackColor = $background
   $tabState.CloseButton.BackColor = $background
  }
@@ -1654,14 +1662,24 @@ function Navigate-PrivatePage([string]$url) {
  $view.CoreWebView2.Navigate($url)
 }
 
-function Initialize-PrivateBrowserTab($view) {
+function Test-LoginTabAddress([string]$url) {
+ $uri = $null
+ return ([Uri]::TryCreate($url,[UriKind]::Absolute,[ref]$uri) -and
+         $uri.Scheme -eq 'https' -and $uri.Host -and !$uri.UserInfo)
+}
+
+function Test-LoginTabNavigation([string]$url) {
+ return ((Test-LoginTabAddress $url) -or $url -eq 'about:blank' -or $url -match '^blob:https://')
+}
+
+function Initialize-BrowserTab($view,[switch]$RememberLogin,$webViewEnvironment = $null) {
  $properties = [Microsoft.Web.WebView2.WinForms.CoreWebView2CreationProperties]::new()
- $properties.UserDataFolder = $webProfilePath
+ $properties.UserDataFolder = if ($RememberLogin) { $loginProfilePath } else { $webProfilePath }
  $properties.Language = 'ko-KR'
- $properties.IsInPrivateModeEnabled = $true
+ $properties.IsInPrivateModeEnabled = !$RememberLogin
  $view.CreationProperties = $properties
  [void]$view.Handle
- $task = $view.EnsureCoreWebView2Async($null)
+ $task = $view.EnsureCoreWebView2Async($webViewEnvironment)
  while (!$task.IsCompleted) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 15 }
  [void]$task.GetAwaiter().GetResult()
  $core = $view.CoreWebView2
@@ -1669,6 +1687,14 @@ function Initialize-PrivateBrowserTab($view) {
  while (!$task.IsCompleted) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 15 }
  [void]$task.GetAwaiter().GetResult()
  $core.Settings.AreDefaultContextMenusEnabled = $true
+ $core.Settings.IsPasswordAutosaveEnabled = $RememberLogin.IsPresent
+ if ($RememberLogin) {
+  $core.Settings.IsGeneralAutofillEnabled = $false
+  $core.add_NavigationStarting({
+   param($sender,$navigation)
+   if (!(Test-LoginTabNavigation $navigation.Uri)) { $navigation.Cancel = $true }
+  })
+ }
  $core.add_WebMessageReceived({
   param($sender,$message)
   try { $msg = $message.TryGetWebMessageAsString() } catch { return }
@@ -1681,30 +1707,52 @@ function Initialize-PrivateBrowserTab($view) {
    Move-BrowserViewport $Matches[1] ([int]$Matches[2])
    return
   }
-  if ($msg -match '^https?://') { Navigate $msg }
+  if (!$script:activeWeb.Tag.RememberLogin -and $msg -match '^https?://') { Navigate $msg }
  })
  $core.add_NewWindowRequested({
   param($sender,$request)
+  $opener = Find-BrowserView $sender
+  if ($opener -and $opener.Tag.RememberLogin) {
+   $request.Handled = $true
+   if (!$request.IsUserInitiated -or !(Test-LoginTabNavigation $request.Uri)) { return }
+   $deferral = $request.GetDeferral()
+   try {
+    [void]$form.BeginInvoke([Action[object,object,object]]{
+     param($popup,$completion,$webViewEnvironment)
+     try { Open-BrowserTab -RememberLogin -PopupRequest $popup -WebViewEnvironment $webViewEnvironment }
+     finally { $completion.Complete() }
+    },[object[]]@($request,$deferral,$sender.Environment))
+   } catch { $deferral.Complete() }
+   return
+  }
   if ($request.Uri -notmatch '^https?://') { return }
   $request.Handled = $true
   if (!$request.IsUserInitiated) { return }
   [void]$form.BeginInvoke([Action[string]]{ param($url) Open-BrowserTab $url },[object[]]@($request.Uri))
  })
- Register-BrowserTab $view
+ Register-BrowserTab $view -RememberLogin:$RememberLogin
 }
 
-function Open-BrowserTab([string]$url = '') {
+function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest = $null,$WebViewEnvironment = $null) {
  if (!$newTabButton.Enabled) { return }
- if ($url -and ([Uri]$url).Host -in @('chatgpt.com','chat.openai.com')) { Navigate $url; return }
+ if ($RememberLogin -and $url -and !(Test-LoginTabAddress $url)) { return }
+ if (!$RememberLogin -and $url -and ([Uri]$url).Host -in @('chatgpt.com','chat.openai.com') -and (Test-GptProfilePage $url)) {
+  Open-GptPage $url
+  return
+ }
  $newTabButton.Enabled = $false
  $view = New-Object Microsoft.Web.WebView2.WinForms.WebView2
  $view.Dock = 'Fill'
  $view.Hide()
  $browserCanvas.Controls.Add($view)
  try {
-  Initialize-PrivateBrowserTab $view
+  Initialize-BrowserTab $view -RememberLogin:$RememberLogin -WebViewEnvironment $WebViewEnvironment
+  if ($PopupRequest) { $PopupRequest.NewWindow = $view.CoreWebView2 }
   Set-ActiveWebView $view
-  if ($url) { Navigate $url } else { $view.CoreWebView2.NavigateToString($script:homeHtml) }
+  if ($PopupRequest) { return }
+  if ($url) { Navigate $url }
+  elseif ($RememberLogin) { [void]$address.Focus() }
+  else { $view.CoreWebView2.NavigateToString($script:homeHtml) }
  } catch {
   if ($view -ne $script:activeWeb) {
    if ($view.Tag) {
@@ -1736,7 +1784,7 @@ function Close-BrowserTab($view) {
  if ($view -eq $script:lastPrivateWeb) {
   $script:lastPrivateWeb = $null
   foreach ($remaining in $tabs.Controls) {
-   if ($remaining.Tag -ne $script:gptWeb) { $script:lastPrivateWeb = $remaining.Tag; break }
+   if ($remaining.Tag -ne $script:gptWeb -and !$remaining.Tag.Tag.RememberLogin) { $script:lastPrivateWeb = $remaining.Tag; break }
   }
  }
  if ($view -eq $script:gptWeb) { $script:gptWeb = $null }
@@ -1827,6 +1875,10 @@ function Navigate($url) {
  try {
   $absolute = Convert-Url $url
   $uri = [Uri]$absolute
+  if ($script:activeWeb.Tag.RememberLogin -and (Test-LoginTabAddress $absolute)) {
+   $script:activeWeb.CoreWebView2.Navigate($absolute)
+   return
+  }
   if (($uri.Host -in @('chatgpt.com','chat.openai.com') -or $script:activeWeb -eq $script:gptWeb) -and
       (Test-GptProfilePage $absolute)) {
    Open-GptPage $absolute
@@ -3884,6 +3936,10 @@ function Render-Favorites{
   $newTabItem = $menu.Items.Add('새 탭에서 열기')
   $newTabItem.Tag = $b.Tag
   $newTabItem.Add_Click({ param($sender,$eventArgs) Open-BrowserTab ([string]$sender.Tag) })
+  $loginTabItem = $menu.Items.Add('로그인 기억 탭에서 열기')
+  $loginTabItem.Tag = $b.Tag
+  $loginTabItem.Enabled = Test-LoginTabAddress ([string]$b.Tag)
+  $loginTabItem.Add_Click({ param($sender,$eventArgs) Open-BrowserTab ([string]$sender.Tag) -RememberLogin })
  }
  Finish-RibbonList $favPanel
 }
@@ -4406,7 +4462,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.14'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.15'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
@@ -4468,7 +4524,7 @@ Render-Favorites;Render-Phrases
 $form.WindowState='Maximized'
 [void]$form.Handle
 try { Apply-RibbonSettings (Load-Json (Join-Path $root 'ribbon-layout.vault') $null) } catch {}
-Initialize-PrivateBrowserTab $web
+Initialize-BrowserTab $web
 Set-ActiveWebView $web
 $web.CoreWebView2.NavigateToString($script:homeHtml)
 $form.Add_Shown({Start-PaletteHotkey;Check-Update})
