@@ -3704,6 +3704,15 @@ function Get-DepartmentRosterRevision($rows) {
  return [int]$revisions[0]
 }
 
+function Get-DepartmentRosterScope($rows,[int]$revision) {
+ if (!$rows[0].PSObject.Properties['교체범위']) { return '' }
+ $scopes = @($rows.'교체범위' | Select-Object -Unique)
+ if ($scopes.Count -ne 1 -or !$revision -or [string]::IsNullOrWhiteSpace($scopes[0])) {
+  throw '교체할 명단에는 같은 교체범위와 명단버전을 입력하세요.'
+ }
+ return ([string]$scopes[0]).Trim()
+}
+
 function Find-DownloadedDepartmentRoster {
  foreach ($directory in (Get-PersonalDownloadDirectories)) {
   Get-ChildItem -LiteralPath $directory -Filter '토건_부서_담당자*.csv' -File -ErrorAction SilentlyContinue |
@@ -3711,18 +3720,34 @@ function Find-DownloadedDepartmentRoster {
  }
 }
 
-function Merge-DepartmentRoster($existing,$rows,[switch]$FillMissingPhones) {
+function Merge-DepartmentRoster($existing,$rows,[switch]$FillMissingPhones,[string]$scope) {
  $entries = [ordered]@{}
  $savedPhones = @{}
  $existingNames = @{}
+ $scopeKey = Get-DepartmentSearchKey $scope
+ $incomingNames = @{}
+ if ($scopeKey) {
+  foreach ($row in $rows) { $incomingNames[(Get-DepartmentSearchKey $row.담당자)] = $true }
+ }
  foreach ($contact in $existing) {
-  $entries[(Get-DepartmentContactKey $contact)] = $contact
   $name = Get-DepartmentSearchKey $contact.Name
   $existingNames[$name] = $true
   if ($contact.Phone) {
    if (!$savedPhones.ContainsKey($name)) { $savedPhones[$name] = $contact.Phone }
    elseif ($savedPhones[$name] -ne $contact.Phone) { $savedPhones[$name] = '' }
   }
+  if ($scopeKey) {
+   $aliases = @($contact.Aliases -split '\|' | ForEach-Object { Get-DepartmentSearchKey $_ })
+   if ($scopeKey -in $aliases) {
+    if (!$incomingNames.ContainsKey($name) -and $contact.Phone) {
+     $entry = [pscustomobject]@{Department=''; Name=$contact.Name; Role=$contact.Role; Aliases=$scope; Phone=$contact.Phone}
+     $entries[(Get-DepartmentContactKey $entry)] = $entry
+    }
+    continue
+   }
+   if ($incomingNames.ContainsKey($name) -and (!$contact.Department -or !$contact.Aliases)) { continue }
+  }
+  $entries[(Get-DepartmentContactKey $contact)] = $contact
  }
  $newPhones = @{}
  $count = 0
@@ -3764,13 +3789,14 @@ function Merge-DepartmentRoster($existing,$rows,[switch]$FillMissingPhones) {
  }
 }
 
-function Save-DepartmentRoster([string]$contactFile,$contacts,[int]$revision) {
- Save-Json $contactFile ([pscustomobject]@{Contacts=@($contacts); RosterRevision=$revision})
+function Save-DepartmentRoster([string]$contactFile,$contacts,[int]$revision,[string]$scope) {
+ Save-Json $contactFile ([pscustomobject]@{Contacts=@($contacts); RosterRevision=$revision; RosterScope=$scope})
 }
 
 function Update-DownloadedDepartmentRoster([string]$contactFile,$state) {
  $latestRows = $null
  $latestRevision = $state.RosterRevision
+ $latestScope = $state.RosterScope
  $legacyRows = $null
  $namesWithPhones = @{}
  foreach ($contact in $state.Contacts) {
@@ -3780,11 +3806,13 @@ function Update-DownloadedDepartmentRoster([string]$contactFile,$state) {
   try {
    $rows = @(Read-DepartmentRoster $file.FullName)
    $revision = Get-DepartmentRosterRevision $rows
+   $scope = Get-DepartmentRosterScope $rows $revision
   }
   catch { continue }
-  if ($revision -gt $latestRevision) {
+  if ($revision -gt $latestRevision -or ($revision -eq $latestRevision -and $scope -and !$latestScope)) {
    $latestRows = $rows
    $latestRevision = $revision
+   $latestScope = $scope
   } elseif (!$revision -and !$state.RosterRevision -and !$legacyRows) {
    if (!$state.Contacts.Count) { $legacyRows = $rows; continue }
    $legacyRows = @(foreach ($row in $rows) {
@@ -3795,13 +3823,14 @@ function Update-DownloadedDepartmentRoster([string]$contactFile,$state) {
   }
  }
  if ($latestRows) {
-  $updated = @(Merge-DepartmentRoster $state.Contacts $latestRows)
+  $updated = @(Merge-DepartmentRoster $state.Contacts $latestRows -Scope $latestScope)
  } elseif ($legacyRows) {
   $updated = @(Merge-DepartmentRoster $state.Contacts $legacyRows -FillMissingPhones)
  } else { return }
- Save-DepartmentRoster $contactFile $updated $latestRevision
+ Save-DepartmentRoster $contactFile $updated $latestRevision $latestScope
  $state.Contacts = $updated
  $state.RosterRevision = $latestRevision
+ $state.RosterScope = $latestScope
 }
 
 function Show-DepartmentLookup([switch]$PhoneBook) {
@@ -3822,7 +3851,7 @@ function Show-DepartmentLookup([switch]$PhoneBook) {
  $grid.Columns[2].FillWeight = 60
  $grid.Columns[3].FillWeight = 108
  $grid.Columns[0].Visible = !$PhoneBook
- $state = @{ Contacts=@(); RosterRevision=0; SelectionKey='' }
+ $state = @{ Contacts=@(); RosterRevision=0; RosterScope=''; SelectionKey='' }
  $render = {
   param([switch]$Suggest)
   $grid.Rows.Clear()
@@ -3834,6 +3863,7 @@ function Show-DepartmentLookup([switch]$PhoneBook) {
   }
   $results = @(foreach ($contact in $state.Contacts) {
    $department = Get-DepartmentSearchKey $contact.Department
+   if (!$PhoneBook -and !$department) { continue }
    $name = Get-DepartmentSearchKey $contact.Name
    if ($PhoneBook -and !$contact.Phone -and $namesWithPhones.ContainsKey($name)) { continue }
    $key = if ($PhoneBook) { $name } else { Get-DepartmentContactKey $contact }
@@ -3898,11 +3928,15 @@ function Show-DepartmentLookup([switch]$PhoneBook) {
    $picker.Filter = '담당자 명단 CSV (*.csv)|*.csv'
    if ($picker.ShowDialog($dialog) -ne 'OK') { return }
    $rows = @(Read-DepartmentRoster $picker.FileName)
-   $revision = [Math]::Max($state.RosterRevision, (Get-DepartmentRosterRevision $rows))
-   $updated = @(Merge-DepartmentRoster $state.Contacts $rows)
-   Save-DepartmentRoster $contactFile $updated $revision
+   $fileRevision = Get-DepartmentRosterRevision $rows
+   $scope = Get-DepartmentRosterScope $rows $fileRevision
+   $revision = [Math]::Max($state.RosterRevision, $fileRevision)
+   $savedScope = if ($fileRevision -ge $state.RosterRevision -and $scope) { $scope } else { $state.RosterScope }
+   $updated = @(Merge-DepartmentRoster $state.Contacts $rows -Scope $scope)
+   Save-DepartmentRoster $contactFile $updated $revision $savedScope
    $state.Contacts = $updated
    $state.RosterRevision = $revision
+   $state.RosterScope = $savedScope
    $state.SelectionKey = ''
    & $render
    if ($PhoneBook -and !($updated | Where-Object { $_.Phone } | Select-Object -First 1)) {
@@ -3917,6 +3951,7 @@ function Show-DepartmentLookup([switch]$PhoneBook) {
    if ($savedContacts.Count -eq 1 -and $savedContacts[0].PSObject.Properties['RosterRevision']) {
     $state.Contacts = @($savedContacts[0].Contacts)
     $state.RosterRevision = [int]$savedContacts[0].RosterRevision
+    $state.RosterScope = [string]$savedContacts[0].RosterScope
    } else { $state.Contacts = $savedContacts }
    $downloadIssue = ''
    try {
@@ -4498,7 +4533,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.16'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.17'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
