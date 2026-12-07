@@ -3694,6 +3694,16 @@ function Read-DepartmentRoster([string]$path) {
  $rows
 }
 
+function Get-DepartmentRosterRevision($rows) {
+ if (!$rows[0].PSObject.Properties['명단버전']) { return 0 }
+ $revisions = @($rows.'명단버전' | Select-Object -Unique)
+ $date = [datetime]::MinValue
+ if ($revisions.Count -ne 1 -or ![datetime]::TryParseExact($revisions[0], 'yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$date)) {
+  throw '명단버전 열에 같은 날짜를 YYYYMMDD 형식으로 입력하세요.'
+ }
+ return [int]$revisions[0]
+}
+
 function Find-DownloadedDepartmentRoster {
  foreach ($directory in (Get-PersonalDownloadDirectories)) {
   Get-ChildItem -LiteralPath $directory -Filter '토건_부서_담당자*.csv' -File -ErrorAction SilentlyContinue |
@@ -3737,7 +3747,7 @@ function Merge-DepartmentRoster($existing,$rows,[switch]$FillMissingPhones) {
   }
   $key = Get-DepartmentContactKey $entry
   if (!$entry.Phone -and $savedPhones.ContainsKey($name)) { $entry.Phone = $savedPhones[$name] }
-  # A download can fill contacts, while only an explicit import changes existing assignments.
+  # Legacy downloads can fill in contact details without replacing saved assignments.
   if (!$FillMissingPhones -or !$existing.Count -or (!$department -and !$existingNames.ContainsKey($name))) {
    $entries[$key] = $entry
   }
@@ -3754,29 +3764,44 @@ function Merge-DepartmentRoster($existing,$rows,[switch]$FillMissingPhones) {
  }
 }
 
-function Update-DownloadedDepartmentRoster([string]$contactFile,$existing) {
+function Save-DepartmentRoster([string]$contactFile,$contacts,[int]$revision) {
+ Save-Json $contactFile ([pscustomobject]@{Contacts=@($contacts); RosterRevision=$revision})
+}
+
+function Update-DownloadedDepartmentRoster([string]$contactFile,$state) {
+ $latestRows = $null
+ $latestRevision = $state.RosterRevision
+ $legacyRows = $null
  $namesWithPhones = @{}
- foreach ($contact in $existing) {
+ foreach ($contact in $state.Contacts) {
   if ($contact.Phone) { $namesWithPhones[(Get-DepartmentSearchKey $contact.Name)] = $true }
  }
  foreach ($file in (Find-DownloadedDepartmentRoster | Sort-Object LastWriteTimeUtc -Descending)) {
-  try { $rows = @(Read-DepartmentRoster $file.FullName) }
+  try {
+   $rows = @(Read-DepartmentRoster $file.FullName)
+   $revision = Get-DepartmentRosterRevision $rows
+  }
   catch { continue }
-  $missing = @($rows | Where-Object {
-   $_.담당자 -and $_.전화번호 -and !$namesWithPhones.ContainsKey((Get-DepartmentSearchKey $_.담당자))
-  })
-  if (!$missing.Count) { continue }
-  # When a roster already exists, add missing people without changing department assignments.
-  if ($existing.Count) {
-   $rows = @(foreach ($row in $missing) {
-    [pscustomobject]@{부서=''; 담당자=$row.담당자; 직책=$row.직책; 별칭=$row.별칭; 전화번호=$row.전화번호}
+  if ($revision -gt $latestRevision) {
+   $latestRows = $rows
+   $latestRevision = $revision
+  } elseif (!$revision -and !$state.RosterRevision -and !$legacyRows) {
+   if (!$state.Contacts.Count) { $legacyRows = $rows; continue }
+   $legacyRows = @(foreach ($row in $rows) {
+    if ($row.담당자 -and $row.전화번호 -and !$namesWithPhones.ContainsKey((Get-DepartmentSearchKey $row.담당자))) {
+     [pscustomobject]@{부서=''; 담당자=$row.담당자; 직책=$row.직책; 별칭=$row.별칭; 전화번호=$row.전화번호}
+    }
    })
   }
-  $updated = @(Merge-DepartmentRoster $existing $rows -FillMissingPhones)
-  Save-Json $contactFile $updated
-  return ,$updated
  }
- return ,$existing
+ if ($latestRows) {
+  $updated = @(Merge-DepartmentRoster $state.Contacts $latestRows)
+ } elseif ($legacyRows) {
+  $updated = @(Merge-DepartmentRoster $state.Contacts $legacyRows -FillMissingPhones)
+ } else { return }
+ Save-DepartmentRoster $contactFile $updated $latestRevision
+ $state.Contacts = $updated
+ $state.RosterRevision = $latestRevision
 }
 
 function Show-DepartmentLookup([switch]$PhoneBook) {
@@ -3797,7 +3822,7 @@ function Show-DepartmentLookup([switch]$PhoneBook) {
  $grid.Columns[2].FillWeight = 60
  $grid.Columns[3].FillWeight = 108
  $grid.Columns[0].Visible = !$PhoneBook
- $state = @{ Contacts=@(); SelectionKey='' }
+ $state = @{ Contacts=@(); RosterRevision=0; SelectionKey='' }
  $render = {
   param([switch]$Suggest)
   $grid.Rows.Clear()
@@ -3850,7 +3875,12 @@ function Show-DepartmentLookup([switch]$PhoneBook) {
                  elseif ($PhoneBook -and !$namesWithPhones.Count) { '저장된 전화번호가 없습니다. 최신 담당자 CSV를 가져오세요.' }
                  elseif (!$ranked.Count) { '등록된 명단에서 일치하는 항목이 없습니다.' }
                  elseif ($PhoneBook -and !($ranked | Where-Object { $_.Contact.Phone } | Select-Object -First 1)) { '이름은 등록되어 있습니다. 전화번호가 있는 담당자 CSV를 가져오세요.' }
-                 else { '검색 결과 '+$ranked.Count+'개 · 등록된 명단 기준' }
+                 else {
+                  $label = if ($state.RosterRevision) {
+                   [datetime]::ParseExact([string]$state.RosterRevision, 'yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture).ToString('yyyy-MM-dd')+' 명단 반영'
+                  } else { '등록된 명단 기준' }
+                  '검색 결과 '+$ranked.Count+'개 · '+$label
+                 }
  }
  $departmentSuggestions = New-WorkSuggestions $dialog $query '부서 추천' {
   param($choice)
@@ -3868,9 +3898,11 @@ function Show-DepartmentLookup([switch]$PhoneBook) {
    $picker.Filter = '담당자 명단 CSV (*.csv)|*.csv'
    if ($picker.ShowDialog($dialog) -ne 'OK') { return }
    $rows = @(Read-DepartmentRoster $picker.FileName)
+   $revision = [Math]::Max($state.RosterRevision, (Get-DepartmentRosterRevision $rows))
    $updated = @(Merge-DepartmentRoster $state.Contacts $rows)
-   Save-Json $contactFile $updated
+   Save-DepartmentRoster $contactFile $updated $revision
    $state.Contacts = $updated
+   $state.RosterRevision = $revision
    $state.SelectionKey = ''
    & $render
    if ($PhoneBook -and !($updated | Where-Object { $_.Phone } | Select-Object -First 1)) {
@@ -3881,10 +3913,14 @@ function Show-DepartmentLookup([switch]$PhoneBook) {
  })
  try {
   try {
-   $state.Contacts = Load-Json $contactFile $null
+   $savedContacts = Load-Json $contactFile $null
+   if ($savedContacts.Count -eq 1 -and $savedContacts[0].PSObject.Properties['RosterRevision']) {
+    $state.Contacts = @($savedContacts[0].Contacts)
+    $state.RosterRevision = [int]$savedContacts[0].RosterRevision
+   } else { $state.Contacts = $savedContacts }
    $downloadIssue = ''
    try {
-    $state.Contacts = Update-DownloadedDepartmentRoster $contactFile $state.Contacts
+    Update-DownloadedDepartmentRoster $contactFile $state
    } catch { $downloadIssue = '다운로드 명단을 적용할 수 없습니다. '+$_.Exception.GetBaseException().Message }
    & $render
    if ($downloadIssue) { $status.Text = $downloadIssue }
@@ -4462,7 +4498,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.15'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.16'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
