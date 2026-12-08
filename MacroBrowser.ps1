@@ -3789,8 +3789,58 @@ function Merge-DepartmentRoster($existing,$rows,[switch]$FillMissingPhones,[stri
  }
 }
 
-function Save-DepartmentRoster([string]$contactFile,$contacts,[int]$revision,[string]$scope) {
- Save-Json $contactFile ([pscustomobject]@{Contacts=@($contacts); RosterRevision=$revision; RosterScope=$scope})
+function ConvertTo-PlantRoster($contacts) {
+ $byDepartment = @{}
+ $phoneBook = [ordered]@{}
+ $phonesByName = @{}
+ foreach ($contact in $contacts) {
+  $name = Get-DepartmentSearchKey $contact.Name
+  if (!$name) { continue }
+  $department = Get-DepartmentSearchKey $contact.Department
+  if ($department) { $byDepartment[$department] = $contact }
+  $phone = Get-DepartmentSearchKey $contact.Phone
+  if ($phone) {
+   if (!$phonesByName.ContainsKey($name)) { $phonesByName[$name] = $contact.Phone }
+   elseif ((Get-DepartmentSearchKey $phonesByName[$name]) -ne $phone) { $phonesByName[$name] = '' }
+  }
+  $phoneBook[$name+'|'+$phone] = [pscustomobject]@{
+   Department=''; Name=$contact.Name; Role=$contact.Role; Aliases=''; Phone=$contact.Phone
+  }
+ }
+
+ # Recover the two current assignments from the confirmed entries in older rosters.
+ $combined = @('2·3공장','2,3공장')
+ $combinedKeys = @($combined | ForEach-Object { Get-DepartmentSearchKey $_ })
+ $hasCombined = @($combinedKeys | Where-Object { $byDepartment.ContainsKey($_) }).Count -gt 0
+ $firstPlantSources = if ($hasCombined) { @('1공장') } else { @('동제련2팀','1공장 연단지','연단지','1공장') }
+ $groups = @(
+  @{Department='1공장'; Aliases=''; Sources=@($firstPlantSources)}
+  @{Department='2·3공장'; Aliases='2공장|3공장|2,3공장'; Sources=($combined + @('귀금속','기술연구소','3공장'))}
+ )
+ foreach ($group in $groups) {
+  foreach ($source in $group.Sources) {
+   $contact = $byDepartment[(Get-DepartmentSearchKey $source)]
+   if (!$contact) { continue }
+   $name = Get-DepartmentSearchKey $contact.Name
+   $phone = if ($contact.Phone) { $contact.Phone } else { $phonesByName[$name] }
+   $phoneBook.Remove($name+'|'+(Get-DepartmentSearchKey $phone))
+   [pscustomobject]@{Department=$group.Department; Name=$contact.Name; Role=$contact.Role; Aliases=$group.Aliases; Phone=$phone}
+   break
+  }
+ }
+ foreach ($person in $phoneBook.Values) {
+  if (!$person.Phone -and $phonesByName.ContainsKey((Get-DepartmentSearchKey $person.Name))) { continue }
+  $person
+ }
+}
+
+function Save-DepartmentRoster([string]$contactFile,$state,$contacts,[int]$revision,[string]$scope) {
+ $plantRoster = @(ConvertTo-PlantRoster $contacts)
+ Save-Json $contactFile ([pscustomobject]@{Contacts=$plantRoster; RosterRevision=$revision; RosterScope=$scope; PlantRoster=$true})
+ $state.Contacts = $plantRoster
+ $state.RosterRevision = $revision
+ $state.RosterScope = $scope
+ $state.PlantRoster = $true
 }
 
 function Update-DownloadedDepartmentRoster([string]$contactFile,$state) {
@@ -3827,10 +3877,29 @@ function Update-DownloadedDepartmentRoster([string]$contactFile,$state) {
  } elseif ($legacyRows) {
   $updated = @(Merge-DepartmentRoster $state.Contacts $legacyRows -FillMissingPhones)
  } else { return }
- Save-DepartmentRoster $contactFile $updated $latestRevision $latestScope
- $state.Contacts = $updated
- $state.RosterRevision = $latestRevision
- $state.RosterScope = $latestScope
+ Save-DepartmentRoster $contactFile $state $updated $latestRevision $latestScope
+}
+
+function Initialize-DepartmentRoster([string]$contactFile,$state) {
+ $savedContacts = Load-Json $contactFile $null
+ if ($savedContacts.Count -eq 1 -and $savedContacts[0].PSObject.Properties['RosterRevision']) {
+  $state.Contacts = @($savedContacts[0].Contacts)
+  $state.RosterRevision = [int]$savedContacts[0].RosterRevision
+  $state.RosterScope = [string]$savedContacts[0].RosterScope
+  $state.PlantRoster = [bool]$savedContacts[0].PlantRoster
+ } else { $state.Contacts = $savedContacts }
+ $downloadIssue = ''
+ try {
+  Update-DownloadedDepartmentRoster $contactFile $state
+ } catch { $downloadIssue = '다운로드 명단을 적용할 수 없습니다. '+$_.Exception.GetBaseException().Message }
+ if (!$state.PlantRoster -and $state.Contacts.Count) {
+  try { Save-DepartmentRoster $contactFile $state $state.Contacts $state.RosterRevision $state.RosterScope }
+  catch {
+   $state.Contacts = @(ConvertTo-PlantRoster $state.Contacts)
+   $downloadIssue = '정리한 명단을 저장할 수 없습니다. '+$_.Exception.GetBaseException().Message
+  }
+ }
+ return $downloadIssue
 }
 
 function Show-DepartmentLookup([switch]$PhoneBook) {
@@ -3840,18 +3909,18 @@ function Show-DepartmentLookup([switch]$PhoneBook) {
  $query = New-Object Windows.Forms.TextBox
  $query.SetBounds(12,12,424,24)
  $query.Anchor = 'Top,Left,Right'
- $query.AccessibleName = '부서, 담당자 이름 또는 전화번호 검색'
+ $query.AccessibleName = '공장, 담당자 이름 또는 전화번호 검색'
  $dialog.Controls.Add($query)
  $import = New-Button '명단 가져오기' $dialog 448 10 122 28 '#D9E7FA'
  $import.Anchor = 'Top,Right'
- $status = New-WorkStatus $dialog 47 '부서, 담당자 이름 또는 전화번호로 검색하세요.'
- $grid = New-WorkLookupGrid $dialog 74 286 @('부서 / 현장','담당자','직책','전화번호')
+ $status = New-WorkStatus $dialog 47 '공장, 담당자 이름 또는 전화번호로 검색하세요.'
+ $grid = New-WorkLookupGrid $dialog 74 286 @('공장','담당자','직책','전화번호')
  $grid.Columns[0].FillWeight = 148
  $grid.Columns[1].FillWeight = 81
  $grid.Columns[2].FillWeight = 60
  $grid.Columns[3].FillWeight = 108
  $grid.Columns[0].Visible = !$PhoneBook
- $state = @{ Contacts=@(); RosterRevision=0; RosterScope=''; SelectionKey='' }
+ $state = @{ Contacts=@(); RosterRevision=0; RosterScope=''; PlantRoster=$false; SelectionKey='' }
  $render = {
   param([switch]$Suggest)
   $grid.Rows.Clear()
@@ -3863,7 +3932,7 @@ function Show-DepartmentLookup([switch]$PhoneBook) {
   }
   $results = @(foreach ($contact in $state.Contacts) {
    $department = Get-DepartmentSearchKey $contact.Department
-   if (!$PhoneBook -and !$department) { continue }
+   if (!$PhoneBook -and $contact.Department -notin @('1공장','2·3공장')) { continue }
    $name = Get-DepartmentSearchKey $contact.Name
    if ($PhoneBook -and !$contact.Phone -and $namesWithPhones.ContainsKey($name)) { continue }
    $key = if ($PhoneBook) { $name } else { Get-DepartmentContactKey $contact }
@@ -3912,7 +3981,7 @@ function Show-DepartmentLookup([switch]$PhoneBook) {
                   '검색 결과 '+$ranked.Count+'개 · '+$label
                  }
  }
- $departmentSuggestions = New-WorkSuggestions $dialog $query '부서 추천' {
+ $departmentSuggestions = New-WorkSuggestions $dialog $query '공장 및 담당자 추천' {
   param($choice)
   $state.SelectionKey = $choice.Key
   & $render
@@ -3933,10 +4002,7 @@ function Show-DepartmentLookup([switch]$PhoneBook) {
    $revision = [Math]::Max($state.RosterRevision, $fileRevision)
    $savedScope = if ($fileRevision -ge $state.RosterRevision -and $scope) { $scope } else { $state.RosterScope }
    $updated = @(Merge-DepartmentRoster $state.Contacts $rows -Scope $scope)
-   Save-DepartmentRoster $contactFile $updated $revision $savedScope
-   $state.Contacts = $updated
-   $state.RosterRevision = $revision
-   $state.RosterScope = $savedScope
+   Save-DepartmentRoster $contactFile $state $updated $revision $savedScope
    $state.SelectionKey = ''
    & $render
    if ($PhoneBook -and !($updated | Where-Object { $_.Phone } | Select-Object -First 1)) {
@@ -3947,16 +4013,7 @@ function Show-DepartmentLookup([switch]$PhoneBook) {
  })
  try {
   try {
-   $savedContacts = Load-Json $contactFile $null
-   if ($savedContacts.Count -eq 1 -and $savedContacts[0].PSObject.Properties['RosterRevision']) {
-    $state.Contacts = @($savedContacts[0].Contacts)
-    $state.RosterRevision = [int]$savedContacts[0].RosterRevision
-    $state.RosterScope = [string]$savedContacts[0].RosterScope
-   } else { $state.Contacts = $savedContacts }
-   $downloadIssue = ''
-   try {
-    Update-DownloadedDepartmentRoster $contactFile $state
-   } catch { $downloadIssue = '다운로드 명단을 적용할 수 없습니다. '+$_.Exception.GetBaseException().Message }
+   $downloadIssue = Initialize-DepartmentRoster $contactFile $state
    & $render
    if ($downloadIssue) { $status.Text = $downloadIssue }
   } catch { $status.Text = '저장된 명단을 읽을 수 없습니다. '+$_.Exception.GetBaseException().Message }
@@ -4533,7 +4590,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.17'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.18'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
