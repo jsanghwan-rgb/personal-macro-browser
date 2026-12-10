@@ -31,9 +31,116 @@ function Get-Verifier([string]$password,[byte[]]$salt) {
  $derive=New-Object Security.Cryptography.Rfc2898DeriveBytes($password,$salt,310000)
  try {return $derive.GetBytes(32)} finally {$derive.Dispose()}
 }
+function Read-LocalLock {
+ if ([IO.File]::Exists($lockFile)) { ConvertFrom-Json ([IO.File]::ReadAllText($lockFile)) }
+}
+function Test-LocalPassword($record,[string]$password) {
+ if (!$record) { return $false }
+ $salt = [Convert]::FromBase64String($record.salt)
+ $expected = [Convert]::FromBase64String($record.verifier)
+ if ($salt.Length -ne 32 -or $expected.Length -ne 32) { throw '잠금 설정 파일의 형식이 올바르지 않습니다.' }
+ [byte[]]$actual = Get-Verifier $password $salt
+ try {
+  $difference = 0
+  for ($i=0; $i -lt $actual.Length; $i++) { $difference = $difference -bor ($actual[$i] -bxor $expected[$i]) }
+  return $difference -eq 0
+ } finally { [Array]::Clear($actual,0,$actual.Length) }
+}
+function Save-LocalLock([string]$username,[string]$password,[switch]$Replace) {
+ $salt = New-Object byte[] 32
+ $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+ try { $rng.GetBytes($salt) } finally { $rng.Dispose() }
+ [byte[]]$verifier = Get-Verifier $password $salt
+ $tempLock = $lockFile+'.'+[Guid]::NewGuid().ToString('N')+'.tmp'
+ try {
+  $record = @{
+   username=$username; salt=[Convert]::ToBase64String($salt)
+   verifier=[Convert]::ToBase64String($verifier); iterations=310000
+  } | ConvertTo-Json -Compress
+  [IO.Directory]::CreateDirectory($root) | Out-Null
+  [IO.File]::WriteAllText($tempLock,$record,[Text.UTF8Encoding]::new($false))
+  if ($Replace) { [IO.File]::Replace($tempLock,$lockFile,[NullString]::Value) }
+  else { [IO.File]::Move($tempLock,$lockFile) }
+ } finally {
+  [Array]::Clear($verifier,0,$verifier.Length)
+  if ([IO.File]::Exists($tempLock)) { Remove-Item -LiteralPath $tempLock -Force -ErrorAction SilentlyContinue }
+ }
+}
+function Set-LocalPassword([string]$current,[string]$newPassword,[string]$confirmation) {
+ if ($newPassword.Length -lt 8) { throw '새 비밀번호를 8자 이상 입력하세요.' }
+ if ($newPassword -cne $confirmation) { throw '새 비밀번호와 확인이 일치하지 않습니다.' }
+ $mutex = [Threading.Mutex]::new($false,'Local\PersonalMacroBrowser.AccountLock')
+ $ownsMutex = $false
+ try {
+  try { $ownsMutex = $mutex.WaitOne(2000) }
+  catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
+  if (!$ownsMutex) { throw '다른 창에서 비밀번호를 변경 중입니다. 잠시 후 다시 시도하세요.' }
+  $record = Read-LocalLock
+  if (!(Test-LocalPassword $record $current)) { throw '현재 비밀번호를 확인하세요.' }
+  if ($newPassword -ceq $current) { throw '현재 비밀번호와 다른 새 비밀번호를 입력하세요.' }
+  Save-LocalLock $record.username $newPassword -Replace
+ } finally {
+  if ($ownsMutex) { $mutex.ReleaseMutex() }
+  $mutex.Dispose()
+ }
+}
+function New-PasswordField($owner,[string]$caption,[int]$y,[int]$width) {
+ $label = New-Object Windows.Forms.Label
+ $label.Text = $caption
+ $label.SetBounds(20,$y,$width,22)
+ $owner.Controls.Add($label)
+ $box = New-Object Windows.Forms.TextBox
+ $box.SetBounds(20,($y+24),$width,28)
+ $box.UseSystemPasswordChar = $true
+ $box.AccessibleName = $caption
+ $owner.Controls.Add($box)
+ return $box
+}
+function Show-ChangeLocalPassword($owner,[switch]$UpdateSession) {
+ $dialog = New-Object Windows.Forms.Form
+ $dialog.Text = '비밀번호 변경'
+ $dialog.ClientSize = New-Object Drawing.Size(400,286)
+ $dialog.StartPosition = 'CenterParent'
+ $dialog.FormBorderStyle = 'FixedDialog'
+ $dialog.MaximizeBox = $false
+ $dialog.MinimizeBox = $false
+ $dialog.ShowInTaskbar = $false
+ $dialog.Font = $owner.Font
+ $dialog.BackColor = '#F0F5F1'
+ $current = New-PasswordField $dialog '현재 비밀번호' 16 360
+ $newPassword = New-PasswordField $dialog '새 비밀번호' 80 360
+ $confirmation = New-PasswordField $dialog '새 비밀번호 확인' 144 360
+ $status = New-Object Windows.Forms.Label
+ $status.SetBounds(20,202,360,37)
+ $status.ForeColor = '#536C61'
+ $status.Text = '새 비밀번호는 8자 이상 입력하세요.'
+ $dialog.Controls.Add($status)
+ $save = New-Button '변경' $dialog 270 240 110 32 '#186751' 'White'
+ $cancel = New-Button '취소' $dialog 150 240 110 32
+ $cancel.DialogResult = 'Cancel'
+ $dialog.CancelButton = $cancel
+ $dialog.AcceptButton = $save
+ $dialog.ActiveControl = $current
+ $save.Add_Click({
+  try {
+   Set-LocalPassword $current.Text $newPassword.Text $confirmation.Text
+   if ($UpdateSession) { $script:sessionPassword = $newPassword.Text }
+   $dialog.DialogResult = 'OK'
+  } catch {
+   $status.ForeColor = '#A52828'
+   $status.Text = $_.Exception.GetBaseException().Message
+  }
+ })
+ try { return $dialog.ShowDialog($owner) -eq 'OK' }
+ finally {
+  $current.Clear()
+  $newPassword.Clear()
+  $confirmation.Clear()
+  $dialog.Dispose()
+ }
+}
 function Unlock-LocalApp {
- $saved=$null
- if(Test-Path $lockFile){$saved=Get-Content $lockFile -Raw|ConvertFrom-Json}
+ $saved = Read-LocalLock
  $dialog=New-Object Windows.Forms.Form
  if($saved){$dialog.Text='로그인'}else{$dialog.Text='처음 설정'}
  $dialog.ClientSize=New-Object Drawing.Size(390,250)
@@ -52,35 +159,35 @@ function Unlock-LocalApp {
  if(-not $saved){$pw2=New-Object Windows.Forms.TextBox;$pw2.SetBounds(20,150,350,30);$pw2.PasswordChar='●';$dialog.Controls.Add($pw2)}
  $status=New-Object Windows.Forms.Label;if($saved){$status.Text='아이디와 잠금 비밀번호를 입력하세요.'}else{$status.Text='잠금 비밀번호를 한 번 더 입력하세요.'};$status.ForeColor='#536C61';$status.SetBounds(20,185,350,24);$dialog.Controls.Add($status)
  $submit=New-Button $(if($saved){'로그인'}else{'설정 저장'}) $dialog 260 211 110 32 '#186751' 'White'
+ if ($saved) {
+  $change = New-Button '비밀번호 변경' $dialog 123 211 127 32
+  $change.Add_Click({
+   if (Show-ChangeLocalPassword $dialog) {
+    $pw.Clear()
+    [void]$pw.Focus()
+    $status.Text = '변경했습니다. 새 비밀번호로 로그인하세요.'
+   }
+  })
+ }
  $submit.Add_Click({
+  try {
    if($saved){
-    if($id.Text -cne $saved.username){$status.Text='아이디 또는 비밀번호를 확인하세요.';return}
-    $salt=[Convert]::FromBase64String($saved.salt)
-    $actual=Get-Verifier $pw.Text $salt
-    $expected=[Convert]::FromBase64String($saved.verifier)
-    $match=$actual.Length -eq $expected.Length
-    $difference=0
-    for($k=0;$k -lt $actual.Length;$k++){$difference=$difference -bor ($actual[$k] -bxor $expected[$k])}
-    $match=$match -and $difference -eq 0
-    [Array]::Clear($actual,0,$actual.Length)
-    if(-not $match){$pw.Clear();$status.Text='아이디 또는 비밀번호를 확인하세요.';return}
+    $record = Read-LocalLock
+    if ($id.Text -cne $record.username -or !(Test-LocalPassword $record $pw.Text)) {
+     $pw.Clear();$status.Text='아이디 또는 비밀번호를 확인하세요.';return
+    }
    } else {
     if($id.Text.Trim() -ne 'jsanghwan'){$status.Text='아이디는 jsanghwan으로 설정됩니다.';return}
     if($pw.Text.Length -lt 8){$status.Text='비밀번호를 8자 이상 입력하세요.';return}
     if($pw.Text -cne $pw2.Text){$status.Text='두 비밀번호가 일치하지 않습니다.';return}
-    $salt=New-Object byte[] 32
-    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($salt)
-    $verifier=Get-Verifier $pw.Text $salt
-    $record=@{username='jsanghwan';salt=[Convert]::ToBase64String($salt);verifier=[Convert]::ToBase64String($verifier);iterations=310000}|ConvertTo-Json
-    [IO.Directory]::CreateDirectory($root)|Out-Null
-    [IO.File]::WriteAllText($lockFile,$record,(New-Object Text.UTF8Encoding($false)))
-    [Array]::Clear($verifier,0,$verifier.Length)
+    Save-LocalLock 'jsanghwan' $pw.Text
    }
    $script:sessionPassword=$pw.Text
    $pw.Clear()
    if($pw2){$pw2.Clear()}
    $dialog.DialogResult='OK'
    $dialog.Close()
+  } catch { $status.Text = $_.Exception.GetBaseException().Message }
  })
  $dialog.AcceptButton=$submit
  $dialog.Add_FormClosed({if($dialog.DialogResult -ne 'OK'){$script:loginCancelled=$true}})
@@ -805,6 +912,11 @@ $settingsMenu.Items.Add('로그인 기억 탭 열기').Add_Click({
  Open-BrowserTab $currentUrl -RememberLogin
 })
 $settingsMenu.Items.Add('내 정보 설정').Add_Click({Edit-Profile})
+$settingsMenu.Items.Add('잠금 비밀번호 변경').Add_Click({
+ if (Show-ChangeLocalPassword $form -UpdateSession) {
+  [void][Windows.Forms.MessageBox]::Show($form,'잠금 비밀번호를 변경했습니다.','변경 완료')
+ }
+})
 $settingsMenu.Items.Add('암호화 백업 내보내기').Add_Click({Export-Backup})
 $settingsMenu.Items.Add('암호화 백업 가져오기').Add_Click({Import-Backup})
 $settingsMenu.Items.Add('저장 경로 확인 또는 변경').Add_Click({Show-StorageSettings})
@@ -4478,9 +4590,38 @@ $phraseList.Add_KeyDown({
  }
 })
 
-function Get-BackupKey([byte[]]$salt) {
- $derive=New-Object Security.Cryptography.Rfc2898DeriveBytes($script:sessionPassword,$salt,310000)
+function Get-BackupKey([byte[]]$salt,[string]$password=$script:sessionPassword) {
+ $derive=New-Object Security.Cryptography.Rfc2898DeriveBytes($password,$salt,310000)
  try{return $derive.GetBytes(64)}finally{$derive.Dispose()}
+}
+function Test-BackupKey([byte[]]$keys,[byte[]]$body,[byte[]]$tag) {
+ $hmac = [Security.Cryptography.HMACSHA256]::new([byte[]]$keys[32..63])
+ try { $expected = $hmac.ComputeHash($body) } finally { $hmac.Dispose() }
+ $difference = 0
+ for ($i=0; $i -lt $expected.Length; $i++) { $difference = $difference -bor ($tag[$i] -bxor $expected[$i]) }
+ return $difference -eq 0
+}
+function Request-BackupPassword {
+ $dialog = New-Object Windows.Forms.Form
+ $dialog.Text = '백업 비밀번호 입력'
+ $dialog.ClientSize = New-Object Drawing.Size(400,132)
+ $dialog.StartPosition = 'CenterParent'
+ $dialog.FormBorderStyle = 'FixedDialog'
+ $dialog.MaximizeBox = $false
+ $dialog.MinimizeBox = $false
+ $dialog.ShowInTaskbar = $false
+ $dialog.Font = $form.Font
+ $dialog.BackColor = '#F0F5F1'
+ $password = New-PasswordField $dialog '백업을 저장할 때 사용한 비밀번호' 16 360
+ $confirm = New-Button '가져오기' $dialog 270 81 110 32 '#186751' 'White'
+ $cancel = New-Button '취소' $dialog 150 81 110 32
+ $confirm.DialogResult = 'OK'
+ $cancel.DialogResult = 'Cancel'
+ $dialog.AcceptButton = $confirm
+ $dialog.CancelButton = $cancel
+ $dialog.ActiveControl = $password
+ try { if ($dialog.ShowDialog($form) -eq 'OK') { return $password.Text } }
+ finally { $password.Clear(); $dialog.Dispose() }
 }
 function Save-Settings {
  [IO.Directory]::CreateDirectory($root)|Out-Null
@@ -4513,7 +4654,7 @@ function Export-Backup {
   $hmac=[Security.Cryptography.HMACSHA256]::new([byte[]]$keys[32..63])
   try{$tag=$hmac.ComputeHash($body)}finally{$hmac.Dispose()}
   [IO.File]::WriteAllBytes($target,[byte[]]([Text.Encoding]::ASCII.GetBytes('PMB1')+$body+$tag))
-  [void][Windows.Forms.MessageBox]::Show($form,('암호화 백업을 저장했습니다.'+[Environment]::NewLine+$target+[Environment]::NewLine+'다른 PC에서는 같은 잠금 비밀번호로 가져오세요.'),'백업 완료')
+  [void][Windows.Forms.MessageBox]::Show($form,('암호화 백업을 저장했습니다.'+[Environment]::NewLine+$target+[Environment]::NewLine+'가져올 때 이 백업을 저장한 당시의 비밀번호를 사용하세요.'),'백업 완료')
  }catch{[void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'백업 실패')}
  finally{$aes.Dispose();[Array]::Clear($keys,0,$keys.Length);[Array]::Clear($plain,0,$plain.Length)}
 }
@@ -4522,14 +4663,18 @@ function Import-Backup {
  if($dialog.ShowDialog($form)-ne'OK'){$dialog.Dispose();return}
  try{
   $data=[IO.File]::ReadAllBytes($dialog.FileName)
-  if($data.Length -lt 68 -or [Text.Encoding]::ASCII.GetString($data,0,4) -ne 'PMB1'){throw '백업 파일 형식이 올바르지 않습니다.'}
+  if($data.Length -lt 84 -or ($data.Length-68)%16 -ne 0 -or [Text.Encoding]::ASCII.GetString($data,0,4) -ne 'PMB1'){throw '백업 파일 형식이 올바르지 않습니다.'}
   $salt=[byte[]]$data[4..19];$iv=[byte[]]$data[20..35];$tag=[byte[]]$data[($data.Length-32)..($data.Length-1)]
   $body=[byte[]]$data[4..($data.Length-33)]
   $keys=Get-BackupKey $salt
-  $hmac=[Security.Cryptography.HMACSHA256]::new([byte[]]$keys[32..63])
-  try{$expected=$hmac.ComputeHash($body)}finally{$hmac.Dispose()}
-  $difference=0;for($k=0;$k -lt 32;$k++){$difference=$difference -bor ($tag[$k] -bxor $expected[$k])}
-  if($difference -ne 0){throw '백업 비밀번호가 다르거나 파일이 손상되었습니다.'}
+  if (!(Test-BackupKey $keys $body $tag)) {
+   [Array]::Clear($keys,0,$keys.Length)
+   $backupPassword = Request-BackupPassword
+   if (!$backupPassword) { return }
+   try { $keys = Get-BackupKey $salt $backupPassword }
+   finally { $backupPassword = $null }
+   if (!(Test-BackupKey $keys $body $tag)) { throw '백업 비밀번호가 다르거나 파일이 손상되었습니다.' }
+  }
   $cipher=[byte[]]$data[36..($data.Length-33)]
   $aes=[Security.Cryptography.Aes]::Create();$aes.KeySize=256;$aes.Mode='CBC';$aes.Padding='PKCS7';$aes.Key=$keys[0..31];$aes.IV=$iv
   try{$decryptor=$aes.CreateDecryptor();$plain=$decryptor.TransformFinalBlock($cipher,0,$cipher.Length)}finally{$aes.Dispose()}
@@ -4590,7 +4735,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.18'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.19'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
