@@ -821,15 +821,25 @@ function Get-WorkFormJob($workForm,[datetime]$reportDate,[switch]$NewCopy,[strin
   [void][IO.Directory]::CreateDirectory($directory)
   $dayKey = $reportDate.ToString('yyyy-MM-dd')
   $prefix = $workForm.Title+'-'+$dayKey+'-'
+  $template = $CustomTemplate
+  $fileSuffix = '.xlsx'
+  if (!$template -and $workForm.Key -eq 'jsa') {
+   $defaultJsa = Join-Path (Join-Path $root 'CustomWorkTemplates') 'jsa.xlsx'
+   if ([IO.File]::Exists($defaultJsa)) {
+    $template = $defaultJsa
+    # Resume only work created from this revision of the default JSA form.
+    $templateId = (Get-FileHash -LiteralPath $defaultJsa).Hash.Substring(0,12).ToLowerInvariant()
+    $fileSuffix = '-'+$templateId+'.xlsx'
+   }
+  }
   $document = $null
   if (!$NewCopy -and !$CustomTemplate) {
-   $document = Get-ChildItem -LiteralPath $directory -File -Filter ($prefix+'*.xlsx') |
+   $document = Get-ChildItem -LiteralPath $directory -File -Filter ($prefix+'*'+$fileSuffix) |
     Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
   }
   if ($document) {
    return [pscustomobject]@{ Path=$document.FullName; Key=$workForm.Key; Source='' }
   }
-  $template = $CustomTemplate
  if (!$template -and $workForm.Key -eq 'equipment-plan') {
   $template = Get-EquipmentPlanTemplate
   if (!$template) { return }
@@ -845,7 +855,7 @@ function Get-WorkFormJob($workForm,[datetime]$reportDate,[switch]$NewCopy,[strin
   if (![IO.File]::Exists($template)) { throw '선택한 업무 양식 파일을 찾을 수 없습니다.' }
   $stamp = Get-Date -Format 'HHmmss-fff'
   $serial = [Guid]::NewGuid().ToString('N').Substring(0,6)
-  $path = Join-Path $directory ($prefix+$stamp+'-'+$serial+'.xlsx')
+  $path = Join-Path $directory ($prefix+$stamp+'-'+$serial+$fileSuffix)
   return [pscustomobject]@{ Path=$path; Key=$workForm.Key; Source=$template }
 }
 
@@ -4735,7 +4745,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.19'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.20'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
