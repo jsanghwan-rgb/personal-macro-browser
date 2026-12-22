@@ -941,6 +941,7 @@ $lookupMenu.Items.Add('JSA 빈칸 검사').Add_Click({Show-JsaBlankCheck})
 $lookupMenu.Items.Add('날짜별 문서 검색').Add_Click({Show-WorkDocumentSearch})
 $lookupMenu.Items.Add('부서 담당자 조회').Add_Click({Show-DepartmentLookup})
 $lookupMenu.Items.Add('담당자 연락처').Add_Click({Show-DepartmentLookup -PhoneBook})
+$lookupMenu.Items.Add('벨트 조회').Add_Click({Show-BeltLookup})
 [void]$lookupMenu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
 $lookupMenu.Items.Add('다음 근무일 양식 준비').Add_Click({Show-WorkBundle})
 $lookupMenu.Items.Add('허가서 · JSA 나란히 보기 및 대조').Add_Click({Show-PermitJsaPanel})
@@ -1855,7 +1856,7 @@ function Initialize-BrowserTab($view,[switch]$RememberLogin,$webViewEnvironment 
  Register-BrowserTab $view -RememberLogin:$RememberLogin
 }
 
-function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest = $null,$WebViewEnvironment = $null) {
+function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest = $null,$WebViewEnvironment = $null,[string]$LocalHtml = '') {
  if (!$newTabButton.Enabled) { return }
  if ($RememberLogin -and $url -and !(Test-LoginTabAddress $url)) { return }
  if (!$RememberLogin -and $url -and ([Uri]$url).Host -in @('chatgpt.com','chat.openai.com') -and (Test-GptProfilePage $url)) {
@@ -1874,6 +1875,7 @@ function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest 
   if ($PopupRequest) { return }
   if ($url) { Navigate $url }
   elseif ($RememberLogin) { [void]$address.Focus() }
+  elseif ($LocalHtml) { $view.CoreWebView2.NavigateToString($LocalHtml) }
   else { $view.CoreWebView2.NavigateToString($script:homeHtml) }
  } catch {
   if ($view -ne $script:activeWeb) {
@@ -1887,6 +1889,84 @@ function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest 
   }
   [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'새 탭')
  } finally { $newTabButton.Enabled = $true }
+}
+
+function New-BeltLookupPage($entries) {
+ $rows = foreach ($entry in $entries) {
+  $department = [Net.WebUtility]::HtmlEncode([string]$entry.department)
+  $quantity = if ($null -eq $entry.quantity) { '<span class="needs-check">확인 필요</span>' }
+              else { [Net.WebUtility]::HtmlEncode([string]$entry.quantity) }
+  $part = [Net.WebUtility]::HtmlEncode([string]$entry.partNumber)
+  $spec = [Net.WebUtility]::HtmlEncode([string]$entry.specification)
+  $note = [Net.WebUtility]::HtmlEncode([string]$entry.note)
+  "<tr><td>$department</td><td class=`"quantity`">$quantity</td><td class=`"number`">$part</td><td class=`"number spec`">$spec</td><td>$note</td></tr>"
+ }
+ $html = @'
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>벨트 조회</title>
+<style>
+:root{font-family:"Malgun Gothic","Segoe UI",sans-serif;color:#182a38;background:#f3f6fa;color-scheme:light}
+*{box-sizing:border-box}body{margin:0}main{max-width:1120px;margin:auto;padding:clamp(16px,4vw,46px)}
+h1{font-size:clamp(25px,4vw,34px);margin:0 0 20px;letter-spacing:-.055em}
+label{display:block;margin:0 0 8px;font-weight:700}input{width:100%;font:inherit;color:inherit;padding:12px;border:1px solid #9eb4c4;border-radius:8px;background:#fff}
+input:focus-visible{outline:2px solid #1b6555;outline-offset:2px}.status{color:#405663;font-size:14px;margin:13px 0}
+.result{overflow:auto;max-height:65vh;border:1px solid #d5e1e7;border-radius:10px;background:white}
+table{width:100%;min-width:580px;border-collapse:separate;border-spacing:0;font-size:14px;text-align:left}
+th,td{padding:11px 14px;border-bottom:1px solid #e5edf1}th{background:#e7eef4;color:#243f52;position:sticky;top:0;z-index:1}
+tbody tr:nth-child(even){background:#f7fafc}tbody tr:hover{background:#eaf5f1}
+.quantity{text-align:center;white-space:nowrap}.number{font-variant-numeric:tabular-nums;white-space:nowrap}
+.spec{color:#175b4c;font-weight:700}.needs-check{color:#884f18;font-weight:700}.hint{font-size:13px;color:#405663;margin:13px 0 0}
+</style></head><body><main>
+<h1>벨트 조회</h1>
+<label for="query">조업부서 · 규격 · 품번 검색</label>
+<input id="query" type="search" placeholder="조업부서명, 규격 또는 품번을 입력하세요" autocomplete="off" autofocus>
+<p class="status" id="status" role="status" aria-live="polite"></p>
+<div class="result" tabindex="0" aria-label="벨트 조회 결과"><table>
+<thead><tr><th scope="col">조업부서</th><th scope="col" class="quantity">수량</th><th scope="col">품번</th><th scope="col">규격</th><th scope="col">비고</th></tr></thead>
+<tbody><!--BELT_ROWS--></tbody></table></div>
+<p class="hint">수량은 원본의 조업부서별 수량입니다.</p>
+<script>
+const query = document.getElementById('query');
+const status = document.getElementById('status');
+const normalize = text => text.normalize('NFKC').toLowerCase().replace(/[\s/_.#\-‐‑–—]/g, '');
+const entries = Array.from(document.querySelectorAll('tbody tr'), row => ({
+  row,
+  search: [0, 2, 3].map(index => normalize(row.cells[index].textContent)).join(' ')
+}));
+function showMatches() {
+  const terms = query.value.trim().split(/\s+/).map(normalize).filter(Boolean);
+  let count = 0;
+  for (const entry of entries) {
+    const match = terms.every(term => entry.search.includes(term));
+    entry.row.hidden = !match;
+    if (match) count++;
+  }
+  status.textContent = !entries.length ? '등록한 벨트 목록이 없습니다. 벨트 조회 업데이트를 적용해 주세요.' :
+    (count ? `${count}개 항목` : '일치하는 벨트가 없습니다.');
+}
+query.addEventListener('input', showMatches);
+showMatches();
+</script></main></body></html>
+'@
+ return $html.Replace('<!--BELT_ROWS-->',($rows -join [Environment]::NewLine))
+}
+
+function Show-BeltLookup {
+ foreach ($tab in $tabs.Controls) {
+  $view = $tab.Tag
+  if ($view.CoreWebView2 -and $view.CoreWebView2.DocumentTitle -eq '벨트 조회' -and [string]$view.Source -eq 'about:blank') {
+   Set-ActiveWebView $view
+   return
+  }
+ }
+ try {
+  $catalog = Join-Path $root 'belt-catalog.json'
+  $entries = @()
+  if ([IO.File]::Exists($catalog)) { $entries = [IO.File]::ReadAllText($catalog) | ConvertFrom-Json }
+  Open-BrowserTab -LocalHtml (New-BeltLookupPage $entries)
+ } catch { [void][Windows.Forms.MessageBox]::Show($form,'벨트 목록을 열 수 없습니다. '+$_.Exception.GetBaseException().Message,'벨트 조회') }
 }
 
 function Close-BrowserTab($view) {
@@ -4745,7 +4825,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.20'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.21'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
