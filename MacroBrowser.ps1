@@ -1725,6 +1725,7 @@ function Register-BrowserTab($view,[switch]$RememberLogin) {
   param($sender,$navigation)
   $current = Find-BrowserView $sender
   if (!$current -or $navigation.Cancel) { return }
+  if ($navigation.Uri -ne 'about:blank') { $current.Tag.BeltLookup = $false }
   $current.Tag.Loading = $true
   Apply-BrowserZoom $current $navigation.Uri
   if ($current -eq $script:activeWeb) { Set-BrowserPageViewport $navigation.Uri }
@@ -1826,6 +1827,12 @@ function Initialize-BrowserTab($view,[switch]$RememberLogin,$webViewEnvironment 
    return
   }
   if ($sender -ne $script:activeWeb.CoreWebView2) { return }
+  if ($msg -ceq 'pmb-belt-import') {
+   if ($script:activeWeb.Tag.BeltLookup -and $message.Source -eq 'about:blank' -and $sender.DocumentTitle -eq '벨트 조회') {
+    [void]$form.BeginInvoke([Action[object]]{ param($view) Import-BeltCatalog $view },[object[]]@($script:activeWeb))
+   }
+   return
+  }
   if ($msg -match '^pmb-wheel:([xy]):(-?[0-9]{1,4})$') {
    Move-BrowserViewport $Matches[1] ([int]$Matches[2])
    return
@@ -1856,7 +1863,7 @@ function Initialize-BrowserTab($view,[switch]$RememberLogin,$webViewEnvironment 
  Register-BrowserTab $view -RememberLogin:$RememberLogin
 }
 
-function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest = $null,$WebViewEnvironment = $null,[string]$LocalHtml = '') {
+function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest = $null,$WebViewEnvironment = $null,[string]$LocalHtml = '',[switch]$BeltLookup) {
  if (!$newTabButton.Enabled) { return }
  if ($RememberLogin -and $url -and !(Test-LoginTabAddress $url)) { return }
  if (!$RememberLogin -and $url -and ([Uri]$url).Host -in @('chatgpt.com','chat.openai.com') -and (Test-GptProfilePage $url)) {
@@ -1870,6 +1877,7 @@ function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest 
  $browserCanvas.Controls.Add($view)
  try {
   Initialize-BrowserTab $view -RememberLogin:$RememberLogin -WebViewEnvironment $WebViewEnvironment
+  $view.Tag.BeltLookup = $BeltLookup.IsPresent
   if ($PopupRequest) { $PopupRequest.NewWindow = $view.CoreWebView2 }
   Set-ActiveWebView $view
   if ($PopupRequest) { return }
@@ -1910,7 +1918,8 @@ function New-BeltLookupPage($entries) {
 :root{font-family:"Malgun Gothic","Segoe UI",sans-serif;color:#182a38;background:#f3f6fa;color-scheme:light}
 *{box-sizing:border-box}body{margin:0}main{max-width:1120px;margin:auto;padding:clamp(16px,4vw,46px)}
 h1{font-size:clamp(25px,4vw,34px);margin:0 0 20px;letter-spacing:-.055em}
-label{display:block;margin:0 0 8px;font-weight:700}input{width:100%;font:inherit;color:inherit;padding:12px;border:1px solid #9eb4c4;border-radius:8px;background:#fff}
+label{display:block;margin:0 0 8px;font-weight:700}input{width:100%;min-width:0;font:inherit;color:inherit;padding:12px;border:1px solid #9eb4c4;border-radius:8px;background:#fff}
+.search-row{display:flex;gap:10px;align-items:stretch;flex-wrap:wrap}.search-row input{flex:1 1 230px}.search-row button{font:inherit;font-weight:700;color:#fff;background:#186751;border:1px solid #186751;border-radius:8px;padding:10px 14px;cursor:pointer}
 input:focus-visible{outline:2px solid #1b6555;outline-offset:2px}.status{color:#405663;font-size:14px;margin:13px 0}
 .result{overflow:auto;max-height:65vh;border:1px solid #d5e1e7;border-radius:10px;background:white}
 table{width:100%;min-width:580px;border-collapse:separate;border-spacing:0;font-size:14px;text-align:left}
@@ -1921,7 +1930,8 @@ tbody tr:nth-child(even){background:#f7fafc}tbody tr:hover{background:#eaf5f1}
 </style></head><body><main>
 <h1>벨트 조회</h1>
 <label for="query">조업부서 · 규격 · 품번 검색</label>
-<input id="query" type="search" placeholder="조업부서명, 규격 또는 품번을 입력하세요" autocomplete="off" autofocus>
+<div class="search-row"><input id="query" type="search" placeholder="조업부서명, 규격 또는 품번을 입력하세요" autocomplete="off" autofocus>
+<button id="import" type="button">목록 가져오기</button></div>
 <p class="status" id="status" role="status" aria-live="polite"></p>
 <div class="result" tabindex="0" aria-label="벨트 조회 결과"><table>
 <thead><tr><th scope="col">조업부서</th><th scope="col" class="quantity">수량</th><th scope="col">품번</th><th scope="col">규격</th><th scope="col">비고</th></tr></thead>
@@ -1943,29 +1953,91 @@ function showMatches() {
     entry.row.hidden = !match;
     if (match) count++;
   }
-  status.textContent = !entries.length ? '등록한 벨트 목록이 없습니다. 벨트 조회 업데이트를 적용해 주세요.' :
+  status.textContent = !entries.length ? '목록 가져오기를 눌러 Belt-Catalog.json을 선택해 주세요.' :
     (count ? `${count}개 항목` : '일치하는 벨트가 없습니다.');
 }
 query.addEventListener('input', showMatches);
+document.getElementById('import').addEventListener('click', () => window.chrome.webview.postMessage('pmb-belt-import'));
 showMatches();
 </script></main></body></html>
 '@
  return $html.Replace('<!--BELT_ROWS-->',($rows -join [Environment]::NewLine))
 }
 
-function Show-BeltLookup {
- foreach ($tab in $tabs.Controls) {
-  $view = $tab.Tag
-  if ($view.CoreWebView2 -and $view.CoreWebView2.DocumentTitle -eq '벨트 조회' -and [string]$view.Source -eq 'about:blank') {
-   Set-ActiveWebView $view
-   return
+function Read-BeltCatalog([string]$path) {
+ $decoded = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
+ $entries = @($decoded)
+ if (!$entries.Count) { throw '파일에 벨트 목록이 없습니다.' }
+ foreach ($entry in $entries) {
+  $quantity = 0
+  if ([string]::IsNullOrWhiteSpace($entry.department) -or [string]::IsNullOrWhiteSpace($entry.specification) -or
+      $entry.partNumber -notmatch '^\d+$' -or ($null -ne $entry.quantity -and
+      (![int]::TryParse([string]$entry.quantity,[ref]$quantity) -or $quantity -lt 0))) {
+   throw '벨트 목록 형식이 올바르지 않습니다. 저장한 Belt-Catalog.json을 선택해 주세요.'
   }
  }
+ $entries
+}
+
+function Save-BeltCatalog([string]$path,$entries) {
+ [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+ $tempPath = $path+'.'+[Guid]::NewGuid().ToString('N')+'.tmp'
  try {
-  $catalog = Join-Path $root 'belt-catalog.json'
+  $json = ConvertTo-Json -InputObject @($entries) -Depth 4
+  [IO.File]::WriteAllText($tempPath,$json,[Text.UTF8Encoding]::new($false))
+  if ([IO.File]::Exists($path)) { [IO.File]::Replace($tempPath,$path,[NullString]::Value) }
+  else { [IO.File]::Move($tempPath,$path) }
+ } finally { if ([IO.File]::Exists($tempPath)) { [IO.File]::Delete($tempPath) } }
+}
+
+function Get-BeltCatalog([string]$catalog) {
+ if ([IO.File]::Exists($catalog)) { Read-BeltCatalog $catalog; return }
+ $downloads = foreach ($directory in (Get-PersonalDownloadDirectories)) {
+  Get-ChildItem -LiteralPath $directory -Filter 'Belt-Catalog*.json' -File -ErrorAction SilentlyContinue |
+   Where-Object { $_.Name -match '^Belt-Catalog(?: \(\d+\))?\.json$' }
+ }
+ foreach ($file in ($downloads | Sort-Object LastWriteTimeUtc -Descending)) {
+  try { $entries = @(Read-BeltCatalog $file.FullName) } catch { continue }
+  Save-BeltCatalog $catalog $entries
+  return $entries
+ }
+}
+
+function Import-BeltCatalog($view) {
+ if ($view.IsDisposed -or !$view.Tag.BeltLookup -or [string]$view.Source -ne 'about:blank' -or $view.CoreWebView2.DocumentTitle -ne '벨트 조회') { return }
+ $picker = New-Object Windows.Forms.OpenFileDialog
+ try {
+  $picker.Title = '벨트 목록 선택'
+  $picker.Filter = '벨트 목록 (*.json)|*.json'
+  $directories = @(Get-PersonalDownloadDirectories)
+  if ($directories.Count) { $picker.InitialDirectory = $directories[0] }
+  if ($picker.ShowDialog($form) -ne 'OK') { return }
+  $entries = @(Read-BeltCatalog $picker.FileName)
+  $html = New-BeltLookupPage $entries
+  Save-BeltCatalog (Join-Path $root 'belt-catalog.json') $entries
+  $view.CoreWebView2.NavigateToString($html)
+ } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.GetBaseException().Message,'벨트 목록 가져오기') }
+ finally { $picker.Dispose() }
+}
+
+function Show-BeltLookup {
+ try {
+  $entries = @(Get-BeltCatalog (Join-Path $root 'belt-catalog.json'))
+ } catch {
+  [void][Windows.Forms.MessageBox]::Show($form,'저장한 목록을 읽지 못했습니다. 목록 가져오기에서 다시 등록할 수 있습니다.','벨트 조회')
   $entries = @()
-  if ([IO.File]::Exists($catalog)) { $entries = [IO.File]::ReadAllText($catalog) | ConvertFrom-Json }
-  Open-BrowserTab -LocalHtml (New-BeltLookupPage $entries)
+ }
+ try {
+  $html = New-BeltLookupPage $entries
+  foreach ($tab in $tabs.Controls) {
+   $view = $tab.Tag
+   if ($view.CoreWebView2 -and $view.Tag.BeltLookup -and [string]$view.Source -eq 'about:blank') {
+    Set-ActiveWebView $view
+    $view.CoreWebView2.NavigateToString($html)
+    return
+   }
+  }
+  Open-BrowserTab -LocalHtml $html -BeltLookup
  } catch { [void][Windows.Forms.MessageBox]::Show($form,'벨트 목록을 열 수 없습니다. '+$_.Exception.GetBaseException().Message,'벨트 조회') }
 }
 
@@ -4825,7 +4897,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.21'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.22'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
