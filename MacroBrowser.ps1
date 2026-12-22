@@ -942,6 +942,7 @@ $lookupMenu.Items.Add('날짜별 문서 검색').Add_Click({Show-WorkDocumentSea
 $lookupMenu.Items.Add('부서 담당자 조회').Add_Click({Show-DepartmentLookup})
 $lookupMenu.Items.Add('담당자 연락처').Add_Click({Show-DepartmentLookup -PhoneBook})
 $lookupMenu.Items.Add('벨트 조회').Add_Click({Show-BeltLookup})
+$lookupMenu.Items.Add('벨트 목록 가져오기').Add_Click({Import-BeltCatalog})
 [void]$lookupMenu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
 $lookupMenu.Items.Add('다음 근무일 양식 준비').Add_Click({Show-WorkBundle})
 $lookupMenu.Items.Add('허가서 · JSA 나란히 보기 및 대조').Add_Click({Show-PermitJsaPanel})
@@ -1127,6 +1128,9 @@ $zoomDownButton = New-Button '−' $top 0 6 26 27
 $zoomResetButton = New-Button '100%' $top 0 6 46 27
 $zoomUpButton = New-Button '+' $top 0 6 26 27
 $displayButton = New-Button '…' $top 0 6 29 27
+$beltImportButton = New-Button '목록 가져오기' $top 0 6 112 27 '#D9E7FA' '#234C77'
+$beltImportButton.AccessibleName = '벨트 목록 가져오기'
+$beltImportButton.Add_Click({ Import-BeltCatalog })
 $displayButton.AccessibleName = '화면 도구'
 $tooltips.SetToolTip($displayButton,'화면 도구 · 확대, 축소, 영역 캡처')
 $tooltips.SetToolTip($zoomResetButton,'현재 사이트 배율 초기화')
@@ -1147,6 +1151,8 @@ $displayButton.Add_Click({
 
 function Resize-NavigationRow {
  $wide = $top.ClientSize.Width -ge 1050
+ $showBeltImport = $script:activeWeb -and $script:activeWeb.Tag.BeltLookup
+ $beltImportButton.Visible = $showBeltImport
  $inlineTools = @($zoomUpButton,$zoomResetButton,$zoomDownButton,$captureButton)
  foreach ($button in $inlineTools) { $button.Visible = $wide }
  $displayButton.Visible = !$wide
@@ -1154,6 +1160,7 @@ function Resize-NavigationRow {
  $actions = @($foldButton,$update,$lockButton)
  if ($wide) { $actions += $inlineTools } else { $actions += $displayButton }
  $actions += $go
+ if ($showBeltImport) { $actions += $beltImportButton }
  foreach ($button in $actions) {
   $right -= $button.Width
   $button.Left = $right
@@ -1725,7 +1732,10 @@ function Register-BrowserTab($view,[switch]$RememberLogin) {
   param($sender,$navigation)
   $current = Find-BrowserView $sender
   if (!$current -or $navigation.Cancel) { return }
-  if ($navigation.Uri -ne 'about:blank') { $current.Tag.BeltLookup = $false }
+  if ($current.Tag.BeltLookup -and $navigation.Uri -match '^https?://') {
+   $current.Tag.BeltLookup = $false
+   if ($current -eq $script:activeWeb) { Resize-NavigationRow }
+  }
   $current.Tag.Loading = $true
   Apply-BrowserZoom $current $navigation.Uri
   if ($current -eq $script:activeWeb) { Set-BrowserPageViewport $navigation.Uri }
@@ -1743,6 +1753,7 @@ function Set-ActiveWebView($view) {
   $view.Show()
  }
  if ($view -ne $script:gptWeb -and !$view.Tag.RememberLogin) { $script:lastPrivateWeb = $view }
+ Resize-NavigationRow
  foreach ($header in $tabs.Controls) {
   $tabState = $header.Tag.Tag
   $background = if ($tabState.RememberLogin) { if ($header.Tag -eq $view) { '#D4EEE1' } else { '#E6F3EC' } }
@@ -1827,12 +1838,6 @@ function Initialize-BrowserTab($view,[switch]$RememberLogin,$webViewEnvironment 
    return
   }
   if ($sender -ne $script:activeWeb.CoreWebView2) { return }
-  if ($msg -ceq 'pmb-belt-import') {
-   if ($script:activeWeb.Tag.BeltLookup -and $message.Source -eq 'about:blank' -and $sender.DocumentTitle -eq '벨트 조회') {
-    [void]$form.BeginInvoke([Action[object]]{ param($view) Import-BeltCatalog $view },[object[]]@($script:activeWeb))
-   }
-   return
-  }
   if ($msg -match '^pmb-wheel:([xy]):(-?[0-9]{1,4})$') {
    Move-BrowserViewport $Matches[1] ([int]$Matches[2])
    return
@@ -1918,8 +1923,7 @@ function New-BeltLookupPage($entries) {
 :root{font-family:"Malgun Gothic","Segoe UI",sans-serif;color:#182a38;background:#f3f6fa;color-scheme:light}
 *{box-sizing:border-box}body{margin:0}main{max-width:1120px;margin:auto;padding:clamp(16px,4vw,46px)}
 h1{font-size:clamp(25px,4vw,34px);margin:0 0 20px;letter-spacing:-.055em}
-label{display:block;margin:0 0 8px;font-weight:700}input{width:100%;min-width:0;font:inherit;color:inherit;padding:12px;border:1px solid #9eb4c4;border-radius:8px;background:#fff}
-.search-row{display:flex;gap:10px;align-items:stretch;flex-wrap:wrap}.search-row input{flex:1 1 230px}.search-row button{font:inherit;font-weight:700;color:#fff;background:#186751;border:1px solid #186751;border-radius:8px;padding:10px 14px;cursor:pointer}
+label{display:block;margin:0 0 8px;font-weight:700}input{width:100%;font:inherit;color:inherit;padding:12px;border:1px solid #9eb4c4;border-radius:8px;background:#fff}
 input:focus-visible{outline:2px solid #1b6555;outline-offset:2px}.status{color:#405663;font-size:14px;margin:13px 0}
 .result{overflow:auto;max-height:65vh;border:1px solid #d5e1e7;border-radius:10px;background:white}
 table{width:100%;min-width:580px;border-collapse:separate;border-spacing:0;font-size:14px;text-align:left}
@@ -1930,8 +1934,7 @@ tbody tr:nth-child(even){background:#f7fafc}tbody tr:hover{background:#eaf5f1}
 </style></head><body><main>
 <h1>벨트 조회</h1>
 <label for="query">조업부서 · 규격 · 품번 검색</label>
-<div class="search-row"><input id="query" type="search" placeholder="조업부서명, 규격 또는 품번을 입력하세요" autocomplete="off" autofocus>
-<button id="import" type="button">목록 가져오기</button></div>
+<input id="query" type="search" placeholder="조업부서명, 규격 또는 품번을 입력하세요" autocomplete="off" autofocus>
 <p class="status" id="status" role="status" aria-live="polite"></p>
 <div class="result" tabindex="0" aria-label="벨트 조회 결과"><table>
 <thead><tr><th scope="col">조업부서</th><th scope="col" class="quantity">수량</th><th scope="col">품번</th><th scope="col">규격</th><th scope="col">비고</th></tr></thead>
@@ -1953,11 +1956,10 @@ function showMatches() {
     entry.row.hidden = !match;
     if (match) count++;
   }
-  status.textContent = !entries.length ? '목록 가져오기를 눌러 Belt-Catalog.json을 선택해 주세요.' :
+  status.textContent = !entries.length ? '브라우저 상단의 목록 가져오기를 눌러 Belt-Catalog.json을 선택해 주세요.' :
     (count ? `${count}개 항목` : '일치하는 벨트가 없습니다.');
 }
 query.addEventListener('input', showMatches);
-document.getElementById('import').addEventListener('click', () => window.chrome.webview.postMessage('pmb-belt-import'));
 showMatches();
 </script></main></body></html>
 '@
@@ -2003,8 +2005,7 @@ function Get-BeltCatalog([string]$catalog) {
  }
 }
 
-function Import-BeltCatalog($view) {
- if ($view.IsDisposed -or !$view.Tag.BeltLookup -or [string]$view.Source -ne 'about:blank' -or $view.CoreWebView2.DocumentTitle -ne '벨트 조회') { return }
+function Import-BeltCatalog {
  $picker = New-Object Windows.Forms.OpenFileDialog
  try {
   $picker.Title = '벨트 목록 선택'
@@ -2013,9 +2014,8 @@ function Import-BeltCatalog($view) {
   if ($directories.Count) { $picker.InitialDirectory = $directories[0] }
   if ($picker.ShowDialog($form) -ne 'OK') { return }
   $entries = @(Read-BeltCatalog $picker.FileName)
-  $html = New-BeltLookupPage $entries
   Save-BeltCatalog (Join-Path $root 'belt-catalog.json') $entries
-  $view.CoreWebView2.NavigateToString($html)
+  Show-BeltLookup
  } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.GetBaseException().Message,'벨트 목록 가져오기') }
  finally { $picker.Dispose() }
 }
@@ -2031,7 +2031,7 @@ function Show-BeltLookup {
   $html = New-BeltLookupPage $entries
   foreach ($tab in $tabs.Controls) {
    $view = $tab.Tag
-   if ($view.CoreWebView2 -and $view.Tag.BeltLookup -and [string]$view.Source -eq 'about:blank') {
+   if ($view.CoreWebView2 -and $view.Tag.BeltLookup) {
     Set-ActiveWebView $view
     $view.CoreWebView2.NavigateToString($html)
     return
@@ -4881,6 +4881,7 @@ $homeButton.Add_Click({
  $script:gptPendingUrl = ''
  $view = $script:lastPrivateWeb
  if (!$view) { Open-BrowserTab; return }
+ $view.Tag.BeltLookup = $false
  Set-ActiveWebView $view
  Set-BrowserPageViewport 'about:blank'
  if ($view.CoreWebView2) { $view.CoreWebView2.NavigateToString($script:homeHtml) }
@@ -4897,7 +4898,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.22'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.23'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
