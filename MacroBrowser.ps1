@@ -398,7 +398,7 @@ function Finish-RibbonList($items, [switch]$KeepPosition) {
  Update-RibbonScroll $items.Tag
 }
 
-function New-ReportRibbonGroup([string]$name,[int]$x,[int]$width,[bool]$fixedRight) {
+function New-ReportRibbonGroup([string]$name,[int]$x,[int]$width,[bool]$fixedRight,[int]$captionWidth = 98) {
  $group = New-Object Windows.Forms.Panel
  $group.SetBounds($x,0,$width,$ribbon.ClientSize.Height)
  $group.AccessibleName = $name
@@ -413,7 +413,7 @@ function New-ReportRibbonGroup([string]$name,[int]$x,[int]$width,[bool]$fixedRig
  $caption = New-Object Windows.Forms.Label
  $caption.Text = $name
  $caption.ForeColor = '#375778'
- $caption.SetBounds(8,4,98,19)
+ $caption.SetBounds(8,4,$captionWidth,19)
  $group.Controls.Add($caption)
  return $group
 }
@@ -893,7 +893,7 @@ $favoritesGroup = New-ReportRibbonGroup '즐겨찾기' 4 ($ribbonWidth-617) $fal
 $reportGroup = New-ReportRibbonGroup '일보' ($ribbonWidth-613) 123 $true
 $safetyGroup = New-ReportRibbonGroup '안전 문서' ($ribbonWidth-490) 184 $true
 $inputGroup = New-ReportRibbonGroup '자동 입력' ($ribbonWidth-306) 162 $true
-$settingsGroup = New-ReportRibbonGroup '관리' ($ribbonWidth-144) 140 $true
+$settingsGroup = New-ReportRibbonGroup '관리' ($ribbonWidth-144) 140 $true -captionWidth 40
 $script:ribbonTools = [Collections.Generic.List[object]]::new()
 $ribbonSections = @(
  [pscustomobject]@{Id='reports'; Label='일보'; Panel=$reportGroup},
@@ -932,6 +932,10 @@ $settingsMenu.Items.Add('암호화 백업 가져오기').Add_Click({Import-Backu
 $settingsMenu.Items.Add('저장 경로 확인 또는 변경').Add_Click({Show-StorageSettings})
 $settingsMenu.Items.Add('리본 버튼 편집').Add_Click({Show-RibbonEditor})
 $settingsButton.Add_Click({$settingsMenu.Show($settingsButton,0,$settingsButton.Height)})
+$beltListButton = New-RibbonItem '벨트 목록' 0xE8FD $settingsGroup
+$beltListButton.SetBounds(49,1,86,22)
+$beltListButton.AccessibleDescription = '조업부서, 규격 또는 품번으로 벨트 검색'
+$beltListButton.Add_Click({ Show-BeltLookup })
 $lookupButton = New-RibbonItem '조회' 0xE721 $settingsGroup
 $lookupButton.SetBounds(73,24,62,26)
 $lookupButton.BackColor = '#D9E7FA'
@@ -4898,7 +4902,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.23'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.24'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
