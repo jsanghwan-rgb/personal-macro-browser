@@ -919,8 +919,7 @@ $fillButton.Add_Click({Fill-Profile})
 Register-RibbonTool 'palette' 'input' '팔레트' $paletteButton { Toggle-PhrasePalette }
 Register-RibbonTool 'fill' 'input' '자동완성' $fillButton { Fill-Profile }
 
-$settingsButton = New-RibbonItem '설정' 0xE713 $settingsGroup
-$settingsButton.SetBounds(7,24,63,26)
+$settingsButton = New-Button '설정' $settingsGroup 7 24 34 26 'White' '#29465C'
 $settingsMenu = New-Object Windows.Forms.ContextMenuStrip
 $settingsMenu.Items.Add('로그인 기억 탭 열기').Add_Click({
  $currentUrl = [string]$script:activeWeb.Source
@@ -944,9 +943,7 @@ $beltListButton.Add_Click({ Show-InventoryLookup belt })
 $bearingListButton = New-Button '베어링 목록' $settingsGroup 69 1 66 22 'White' '#29465C'
 $bearingListButton.AccessibleDescription = '모터와 FAN의 설치 위치 및 베어링 품번 검색'
 $bearingListButton.Add_Click({ Show-InventoryLookup bearing })
-$lookupButton = New-RibbonItem '조회' 0xE721 $settingsGroup
-$lookupButton.SetBounds(73,24,62,26)
-$lookupButton.BackColor = '#D9E7FA'
+$lookupButton = New-Button '조회' $settingsGroup 44 24 34 26 '#D9E7FA' '#29465C'
 $tooltips.SetToolTip($lookupButton,'JSA 빈칸 검사, 문서 검색, 부서 담당자')
 $lookupMenu = New-Object Windows.Forms.ContextMenuStrip
 $lookupMenu.Items.Add('JSA 빈칸 검사').Add_Click({Show-JsaBlankCheck})
@@ -966,6 +963,10 @@ $lookupMenu.Items.Add('사진 이름 지정').Add_Click({Show-WorkPhotoCopy})
 $hiddenRibbonMenu = $lookupMenu.Items.Add('숨긴 리본 버튼')
 $hiddenRibbonMenu.Visible = $false
 $lookupButton.Add_Click({$lookupMenu.Show($lookupButton,0,$lookupButton.Height)})
+$materialsButton = New-Button '사급자재' $settingsGroup 81 24 54 26 '#D9E7FA' '#234C77'
+$materialsButton.AccessibleDescription = '월별 사급자재 관리대장 편집 및 인쇄'
+$tooltips.SetToolTip($materialsButton,'사급자재 관리대장')
+$materialsButton.Add_Click({ Show-MaterialsLedger })
 
 $workForms = @(
  [pscustomobject]@{ Label='단가'; Title='단가작업일보'; Key='unit-price'; Glyph=0xE9F9 },
@@ -1917,6 +1918,363 @@ function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest 
   }
   [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'새 탭')
  } finally { $newTabButton.Enabled = $true }
+}
+
+function Read-MaterialsLedger([string]$path) {
+ $rows = @(ConvertFrom-Json ([IO.File]::ReadAllText($path)))
+ if (!$rows.Count) { throw '관리대장 파일에 품목이 없습니다.' }
+ $itemMonths = @{}
+ $primaryRows = @{}
+ foreach ($row in $rows) {
+  if ($row.month -notmatch '^20\d\d-(0[1-9]|1[0-2])$' -or [string]::IsNullOrWhiteSpace($row.item) -or
+      $row.primary -isnot [bool] -or [string]::IsNullOrWhiteSpace($row.name)) {
+   throw 'Materials-Ledger.json 형식이 올바르지 않습니다.'
+  }
+  $key = $row.month+':'+$row.item
+  $itemMonths[$key] = $true
+  if ($row.primary) {
+   if ($primaryRows.ContainsKey($key)) { throw '같은 달에 기본 품목이 중복되어 있습니다.' }
+   $primaryRows[$key] = $true
+  }
+  foreach ($field in @('opening','received','used')) {
+   if ($null -ne $row.$field) { [void](Convert-MaterialsQuantity ([string]$row.$field)) }
+  }
+ }
+ if ($itemMonths.Count -ne $primaryRows.Count) { throw '기본 품목이 없는 입출고 내역이 있습니다.' }
+ $rows
+}
+
+function Convert-MaterialsQuantity([string]$text) {
+ if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+ [decimal]$quantity = 0
+ $style = [Globalization.NumberStyles]'AllowLeadingSign,AllowDecimalPoint'
+ if (![decimal]::TryParse($text.Trim(),$style,[Globalization.CultureInfo]::InvariantCulture,[ref]$quantity)) {
+  throw '수량은 숫자로 입력하세요. 소수점도 입력할 수 있습니다.'
+ }
+ $quantity
+}
+
+function Convert-MaterialsDate([string]$text,[string]$month) {
+ if ([string]::IsNullOrWhiteSpace($text)) { return '' }
+ $dates = foreach ($value in ($text -split ',')) {
+  $candidate = $value.Trim()
+  if ($candidate -match '^([0-9]{1,2})/([0-9]{1,2})$') {
+   $candidate = '{0}-{1:00}-{2:00}' -f $month.Substring(0,4),[int]$Matches[1],[int]$Matches[2]
+  }
+  $parsed = [datetime]::MinValue
+  if (![datetime]::TryParseExact($candidate,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture,
+       [Globalization.DateTimeStyles]::None,[ref]$parsed)) { throw '날짜는 YYYY-MM-DD 또는 월/일로 입력하세요.' }
+  $parsed.ToString('yyyy-MM-dd')
+ }
+ $dates -join ', '
+}
+
+function Get-MaterialsBalance($rows) {
+ $balance = @{}
+ foreach ($row in $rows) {
+  $balance[$row.item] = [decimal]$balance[$row.item] + [decimal]$row.opening + [decimal]$row.received - [decimal]$row.used
+ }
+ return $balance
+}
+
+function New-MaterialsLedgerRow($item,[string]$month,[bool]$primary,$opening) {
+ [pscustomobject]@{
+  item=$item.item; name=$item.name; spec=$item.spec; part=$item.part; month=$month; primary=$primary
+  opening=$opening; received=$null; used=$null; date=''; order=''; note=''
+ }
+}
+
+function Find-MaterialsLedgerFile($owner) {
+ foreach ($directory in (Get-PersonalDownloadDirectories)) {
+  $files = Get-ChildItem -LiteralPath $directory -Filter 'Materials-Ledger*.json' -File -ErrorAction SilentlyContinue |
+   Where-Object { $_.Name -match '^Materials-Ledger(?: \(\d+\))?\.json$' } |
+   Sort-Object LastWriteTimeUtc -Descending
+  foreach ($file in $files) {
+   try { $rows = @(Read-MaterialsLedger $file.FullName); return $rows } catch {}
+  }
+ }
+ $picker = New-Object Windows.Forms.OpenFileDialog
+ try {
+  $picker.Title = '사급자재 관리대장 등록'
+  $picker.Filter = '관리대장 파일 (*.json)|*.json'
+  if ($picker.ShowDialog($owner) -eq 'OK') { Read-MaterialsLedger $picker.FileName }
+ } finally { $picker.Dispose() }
+}
+
+function Get-MaterialsPrintRange($grid) {
+ $cells = @($grid.SelectedCells)
+ if (!$cells.Count) { throw '인쇄할 셀 영역을 먼저 선택하세요.' }
+ $rowRange = $cells | Measure-Object -Property RowIndex -Minimum -Maximum
+ $columnRange = $cells | Measure-Object -Property ColumnIndex -Minimum -Maximum
+ $indices = @([int]$columnRange.Minimum..[int]$columnRange.Maximum)
+ $columns = @(foreach ($index in $indices) { $grid.Columns[$index] })
+ $rows = @(for ($i=[int]$rowRange.Minimum; $i -le [int]$rowRange.Maximum; $i++) {
+  $values = @(foreach ($index in $indices) { [string]$grid.Rows[$i].Cells[$index].FormattedValue })
+  [pscustomobject]@{ Cells=$values }
+ })
+ [pscustomobject]@{ Columns=$columns; Rows=$rows }
+}
+
+function Show-MaterialsPrintPreview($owner,$range,[string]$month) {
+ $document = New-Object Drawing.Printing.PrintDocument
+ $dialog = New-Object Windows.Forms.PrintDialog
+ $preview = New-Object Windows.Forms.PrintPreviewDialog
+ $font = New-Object Drawing.Font('Malgun Gothic',9)
+ $heading = New-Object Drawing.Font('Malgun Gothic',15,[Drawing.FontStyle]::Bold)
+ $style = New-Object Drawing.StringFormat
+ $line = New-Object Drawing.Pen([Drawing.Color]::LightGray)
+ try {
+  $document.DocumentName = '사급자재 관리대장 '+$month
+  $dialog.Document = $document
+  $dialog.UseEXDialog = $true
+  if ($dialog.ShowDialog($owner) -ne 'OK') { return }
+  $paper = $document.PrinterSettings.PaperSizes | Where-Object Kind -eq 'A4' | Select-Object -First 1
+  if (!$paper) { throw '선택한 프린터에서 A4 용지를 사용할 수 없습니다.' }
+  $document.DefaultPageSettings.PaperSize = $paper
+  $document.DefaultPageSettings.Landscape = $true
+  $document.DefaultPageSettings.Margins = [Drawing.Printing.Margins]::new(32,32,32,32)
+  $style.Trimming = [Drawing.StringTrimming]::EllipsisCharacter
+  $columnWidth = ($range.Columns | Measure-Object -Property Width -Sum).Sum
+  $page = @{ Next=0 }
+  $document.Add_BeginPrint({ $page.Next = 0 })
+  $document.Add_PrintPage({
+   param($sender,$eventArgs)
+   $graphics = $eventArgs.Graphics
+   $bounds = $eventArgs.MarginBounds
+   $graphics.DrawString(('사급자재 관리대장  '+$month),$heading,[Drawing.Brushes]::Black,[single]$bounds.Left,[single]$bounds.Top)
+   $y = $bounds.Top + 37
+   $widths = @(foreach ($col in $range.Columns) { [single]($bounds.Width*$col.Width/$columnWidth) })
+   $x = [single]$bounds.Left
+   for ($i=0; $i -lt $widths.Count; $i++) {
+    $w = $widths[$i]
+    $graphics.FillRectangle([Drawing.Brushes]::WhiteSmoke,$x,[single]$y,$w,[single]25)
+    $graphics.DrawRectangle($line,$x,[single]$y,$w,[single]25)
+    $rect = [Drawing.RectangleF]::new($x+4,$y+3,$w-8,20)
+    $graphics.DrawString($range.Columns[$i].HeaderText,$font,[Drawing.Brushes]::Black,$rect,$style)
+    $x += $w
+   }
+   $y += 25
+   while ($page.Next -lt $range.Rows.Count) {
+    $cells = $range.Rows[$page.Next].Cells
+    $height = 24
+    for ($i=0; $i -lt $widths.Count; $i++) {
+     $measured = $graphics.MeasureString($cells[$i],$font,[int]($widths[$i]-8))
+     $height = [Math]::Max($height,[Math]::Ceiling($measured.Height)+8)
+    }
+    $height = [Math]::Min($height,$bounds.Height-62)
+    if ($y+$height -gt $bounds.Bottom) { break }
+    $x = [single]$bounds.Left
+    for ($i=0; $i -lt $widths.Count; $i++) {
+     $w = $widths[$i]
+     $graphics.DrawRectangle($line,$x,[single]$y,$w,[single]$height)
+     $rect = [Drawing.RectangleF]::new($x+4,$y+4,$w-8,$height-8)
+     $graphics.DrawString($cells[$i],$font,[Drawing.Brushes]::Black,$rect,$style)
+     $x += $w
+    }
+    $y += $height
+    $page.Next++
+   }
+   $eventArgs.HasMorePages = $page.Next -lt $range.Rows.Count
+  })
+  $preview.Document = $document
+  $preview.Text = '사급자재 관리대장 A4 인쇄 미리보기'
+  $preview.WindowState = 'Maximized'
+  [void]$preview.ShowDialog($owner)
+ } finally {
+  $preview.Dispose()
+  $dialog.Dispose()
+  $document.Dispose()
+  $line.Dispose()
+  $style.Dispose()
+  $heading.Dispose()
+  $font.Dispose()
+ }
+}
+
+function Show-MaterialsLedger {
+ $path = Join-Path $root 'materials-ledger.vault'
+ $mutex = [Threading.Mutex]::new($false,'Local\PersonalMacroBrowser.MaterialsLedger')
+ $locked = $false
+ $dialog = $null
+ try {
+  try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
+  if (!$locked) { throw '다른 브라우저 창에서 사급자재 관리대장이 열려 있습니다.' }
+  $records = Load-Json $path $null
+  if (!$records.Count) {
+   $records = @(Find-MaterialsLedgerFile $form)
+   if (!$records.Count) { return }
+   Save-Json $path $records
+  }
+  $state = @{ Records=[Collections.Generic.List[object]]::new(); Balances=@{}; Dirty=$false }
+  $state.Records.AddRange([object[]]$records)
+  $dialog = New-WorkLookupDialog '사급자재 관리대장' 1110 650
+  $dialog.MinimumSize = [Drawing.Size]::new(710,450)
+  $dialog.WindowState = 'Maximized'
+  $period = New-WorkCombo $dialog 12 12 105 '조회 월'
+  $searchBox = New-Object Windows.Forms.TextBox
+  $searchBox.AccessibleName = '품명·규격·품번·오더 검색'
+  $searchBox.SetBounds(125,13,220,26)
+  $dialog.Controls.Add($searchBox)
+  $nextMonth = New-Button '다음 달 추가' $dialog 355 11 92 29
+  $add = New-Button '내역 추가' $dialog 452 11 74 29
+  $save = New-Button '저장' $dialog 531 11 57 29 '#D9E7FA' '#234C77'
+  $print = New-Button 'A4 인쇄' $dialog 593 11 78 29
+  $status = New-WorkStatus $dialog 47 ''
+  $headers = @('품명','품목마스터','품번','이월','입고','사용','재고','작업일자','오더번호','비고')
+  $fields = @('name','spec','part','opening','received','used','stock','date','order','note')
+  $widths = @(114,174,106,66,66,66,69,118,135,160)
+  $grid = New-WorkLookupGrid $dialog 77 557 $headers
+  $grid.ReadOnly = $false
+  $grid.MultiSelect = $true
+  $grid.SelectionMode = 'CellSelect'
+  $grid.AutoSizeColumnsMode = 'None'
+  $grid.EditMode = 'EditOnKeystrokeOrF2'
+  for ($i=0; $i -lt $fields.Count; $i++) {
+   $grid.Columns[$i].Name = $fields[$i]
+   $grid.Columns[$i].Width = $widths[$i]
+   $grid.Columns[$i].ReadOnly = $fields[$i] -in @('name','spec','part','stock')
+  }
+  $grid.AlternatingRowsDefaultCellStyle.BackColor = '#F1F5FA'
+  foreach ($index in 3..6) { $grid.Columns[$index].DefaultCellStyle.Alignment = 'MiddleRight' }
+
+  $render = {
+   $month = [string]$period.SelectedItem
+   $monthRows = @($state.Records | Where-Object month -eq $month)
+   $state.Balances = Get-MaterialsBalance $monthRows
+   $terms = $searchBox.Text.Trim() -split '\s+' | Where-Object { $_ }
+   $grid.SuspendLayout()
+   try {
+    $grid.Rows.Clear()
+    foreach ($entry in $monthRows) {
+     $text = ($entry.name,$entry.spec,$entry.part,$entry.order -join ' ')
+     if (@($terms | Where-Object { $text.IndexOf($_,[StringComparison]::OrdinalIgnoreCase) -lt 0 }).Count) { continue }
+     $stock = if ($entry.primary) { $state.Balances[$entry.item] }
+     $index = $grid.Rows.Add([object[]]@($entry.name,$entry.spec,$entry.part,$entry.opening,$entry.received,
+          $entry.used,$stock,$entry.date,$entry.order,$entry.note))
+     $grid.Rows[$index].Tag = $entry
+     if (!$entry.primary) { $grid.Rows[$index].Cells['opening'].ReadOnly = $true }
+    }
+    $grid.ClearSelection()
+   } finally { $grid.ResumeLayout() }
+   $status.Text = ('{0}  ·  {1}줄  ·  셀을 드래그해 선택한 영역을 A4로 인쇄할 수 있습니다.' -f $month,$grid.Rows.Count)
+   if ($state.Dirty) { $status.Text += '  ·  저장 전' }
+  }
+
+  $grid.Add_CellValidating({
+   param($sender,$e)
+   if ($e.RowIndex -lt 0) { return }
+   $row = $grid.Rows[$e.RowIndex]
+   if (!$row.Tag -or $row.Cells[$e.ColumnIndex].ReadOnly) { return }
+   $field = $grid.Columns[$e.ColumnIndex].Name
+   if ([string]$row.Tag.$field -ceq [string]$e.FormattedValue) { return }
+   try {
+    if ($field -in @('opening','received','used')) { [void](Convert-MaterialsQuantity $e.FormattedValue) }
+    if ($field -eq 'date') { [void](Convert-MaterialsDate $e.FormattedValue $row.Tag.month) }
+    $row.ErrorText = ''
+   } catch { $row.ErrorText=$_.Exception.Message; $status.Text=$row.ErrorText; $e.Cancel=$true }
+  })
+  $grid.Add_CellEndEdit({
+   param($sender,$e)
+   if ($e.RowIndex -lt 0) { return }
+   $row = $grid.Rows[$e.RowIndex]
+   $field = $grid.Columns[$e.ColumnIndex].Name
+   $entry = $row.Tag
+   if (!$entry) { return }
+   $row.ErrorText = ''
+   $cell = $row.Cells[$e.ColumnIndex]
+   $value = ([string]$cell.Value).Trim()
+   if ([string]$entry.$field -ceq $value) { return }
+   if ($field -in @('opening','received','used')) {
+    $value = Convert-MaterialsQuantity $value
+    $difference = [decimal]$value - [decimal]$entry.$field
+    if ($field -eq 'used') { $difference = -$difference }
+    $state.Balances[$entry.item] += $difference
+    foreach ($peer in $grid.Rows) {
+     if ($peer.Tag.primary -and $peer.Tag.item -eq $entry.item) {
+      $peer.Cells['stock'].Value = $state.Balances[$entry.item]
+     }
+    }
+   }
+   if ($field -eq 'date') { $value = Convert-MaterialsDate $value $entry.month }
+   $entry.$field = $value
+   $cell.Value = $value
+   $state.Dirty = $true
+   $status.Text = '수정했습니다. 저장 버튼을 눌러 반영하세요.'
+  })
+  $period.Add_SelectedIndexChanged({ if ($grid.EndEdit()) { & $render } })
+  $searchBox.Add_TextChanged({ if ($grid.EndEdit()) { & $render } })
+  $add.Add_Click({
+   if (!$grid.EndEdit()) { return }
+   if (!$grid.CurrentRow -or !$grid.SelectedCells.Count) {
+    $status.Text = '내역을 추가할 품목의 셀을 먼저 선택하세요.'
+    return
+   }
+   $item = $grid.CurrentRow.Tag
+   $record = New-MaterialsLedgerRow $item $item.month $false $null
+   $insertAfter = $state.Records.LastIndexOf($item)
+   while ($insertAfter+1 -lt $state.Records.Count -and
+          $state.Records[$insertAfter+1].item -eq $item.item -and $state.Records[$insertAfter+1].month -eq $item.month) { $insertAfter++ }
+   $state.Records.Insert($insertAfter+1,$record)
+   $state.Dirty = $true
+   $searchBox.Clear()
+   & $render
+   foreach ($row in $grid.Rows) {
+    if ([object]::ReferenceEquals($row.Tag,$record)) {
+     $grid.CurrentCell = $row.Cells['used']
+     [void]$grid.BeginEdit($true)
+     break
+    }
+   }
+  })
+  $nextMonth.Add_Click({
+   if (!$grid.EndEdit()) { return }
+   $latest = [string]$period.Items[$period.Items.Count-1]
+   $next = [datetime]::ParseExact($latest+'-01','yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture).AddMonths(1).ToString('yyyy-MM')
+   $recent = @($state.Records | Where-Object month -eq $latest)
+   $balances = Get-MaterialsBalance $recent
+   foreach ($item in $recent) {
+    if ($item.primary) { $state.Records.Add((New-MaterialsLedgerRow $item $next $true $balances[$item.item])) }
+   }
+   $state.Dirty = $true
+   [void]$period.Items.Add($next)
+   $period.SelectedItem = $next
+  })
+  $commit = {
+   if (!$grid.EndEdit()) { return $false }
+   try {
+    Save-Json $path $state.Records.ToArray()
+    $state.Dirty = $false
+    $status.Text = '관리대장에 저장했습니다.'
+    return $true
+   } catch {
+    [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.GetBaseException().Message,'관리대장 저장')
+    return $false
+   }
+  }
+  $save.Add_Click({ [void](& $commit) })
+  $print.Add_Click({
+   if (!$grid.EndEdit()) { return }
+   try { Show-MaterialsPrintPreview $dialog (Get-MaterialsPrintRange $grid) ([string]$period.SelectedItem) }
+   catch { [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.GetBaseException().Message,'A4 인쇄') }
+  })
+  $dialog.Add_FormClosing({
+   param($sender,$eventArgs)
+   if (!$grid.EndEdit()) { $eventArgs.Cancel=$true; return }
+   if (!$state.Dirty) { return }
+   $answer = [Windows.Forms.MessageBox]::Show($dialog,'수정한 사급자재 관리대장을 저장할까요?','관리대장 저장','YesNoCancel')
+   if ($answer -eq 'Cancel' -or ($answer -eq 'Yes' -and !(& $commit))) { $eventArgs.Cancel=$true }
+  })
+  $months = @($records.month | Sort-Object -Unique)
+  $period.Items.AddRange([object[]]$months)
+  $period.SelectedIndex = $period.Items.Count-1
+  [void]$dialog.ShowDialog($form)
+ } catch {
+  [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.GetBaseException().Message,'사급자재 관리대장')
+ } finally {
+  if ($dialog) { $dialog.Dispose() }
+  if ($locked) { $mutex.ReleaseMutex() }
+  $mutex.Dispose()
+ }
 }
 
 function New-InventoryLookupPage([string]$kind,$entries) {
@@ -4959,7 +5317,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.27'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.28'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
