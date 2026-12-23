@@ -1911,9 +1911,11 @@ function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest 
 function New-BeltLookupPage($entries) {
  $rows = foreach ($entry in $entries) {
   $department = [Net.WebUtility]::HtmlEncode([string]$entry.department)
-  $quantity = if ($null -eq $entry.quantity) { '<span class="needs-check">확인 필요</span>' }
+  $quantity = if ($entry.specification -eq '직결' -and $null -eq $entry.quantity) { '—' }
+              elseif ($null -eq $entry.quantity) { '<span class="needs-check">확인 필요</span>' }
               else { [Net.WebUtility]::HtmlEncode([string]$entry.quantity) }
-  $part = [Net.WebUtility]::HtmlEncode([string]$entry.partNumber)
+  $part = if ([string]::IsNullOrWhiteSpace($entry.partNumber)) { '—' }
+          else { [Net.WebUtility]::HtmlEncode([string]$entry.partNumber) }
   $spec = [Net.WebUtility]::HtmlEncode([string]$entry.specification)
   $note = [Net.WebUtility]::HtmlEncode([string]$entry.note)
   "<tr><td>$department</td><td class=`"quantity`">$quantity</td><td class=`"number`">$part</td><td class=`"number spec`">$spec</td><td>$note</td></tr>"
@@ -1947,7 +1949,7 @@ tbody tr:nth-child(even){background:#f7fafc}tbody tr:hover{background:#eaf5f1}
 <script>
 const query = document.getElementById('query');
 const status = document.getElementById('status');
-const normalize = text => text.normalize('NFKC').toLowerCase().replace(/[\s/_.#\-‐‑–—]/g, '');
+const normalize = text => text.normalize('NFKC').toLowerCase().replace(/[\s/,_.#\-‐‑–—]/g, '');
 const entries = Array.from(document.querySelectorAll('tbody tr'), row => ({
   row,
   search: [0, 2, 3].map(index => normalize(row.cells[index].textContent)).join(' ')
@@ -1977,7 +1979,7 @@ function Read-BeltCatalog([string]$path) {
  foreach ($entry in $entries) {
   $quantity = 0
   if ([string]::IsNullOrWhiteSpace($entry.department) -or [string]::IsNullOrWhiteSpace($entry.specification) -or
-      $entry.partNumber -notmatch '^\d+$' -or ($null -ne $entry.quantity -and
+      ($entry.partNumber -and $entry.partNumber -notmatch '^\d+$') -or ($null -ne $entry.quantity -and
       (![int]::TryParse([string]$entry.quantity,[ref]$quantity) -or $quantity -lt 0))) {
    throw '벨트 목록 형식이 올바르지 않습니다. 저장한 Belt-Catalog.json을 선택해 주세요.'
   }
@@ -4902,7 +4904,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.24'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.25'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
