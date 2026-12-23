@@ -1921,7 +1921,8 @@ function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest 
 }
 
 function Read-MaterialsLedger([string]$path) {
- $rows = @(ConvertFrom-Json ([IO.File]::ReadAllText($path)))
+ $decoded = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -ErrorAction Stop
+ $rows = @($decoded)
  if (!$rows.Count) { throw '관리대장 파일에 품목이 없습니다.' }
  $itemMonths = @{}
  $primaryRows = @{}
@@ -5317,7 +5318,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.28'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.29'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
