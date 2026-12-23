@@ -898,7 +898,7 @@ $inputGroup = New-ReportRibbonGroup '자동 입력' ($ribbonWidth-306) 162 $true
 $settingsGroup = New-ReportRibbonGroup '관리' ($ribbonWidth-144) 140 $true -captionWidth 0
 $inventoryCatalogs = @{
  belt = @{ Title='벨트 조회'; File='Belt-Catalog.json'; Search='조업부서 · 규격 · 품번 검색'; Hint='수량은 원본의 조업부서별 수량입니다.' }
- bearing = @{ Title='베어링 조회'; File='Bearing-Catalog.json'; Search='설치 위치 · 베어링 품번 검색'; Hint='품번은 엑셀의 교체·수리 이력에 적힌 값입니다.' }
+ bearing = @{ Title='베어링 조회'; File='Bearing-Catalog.json'; Search='설치 위치 · 베어링 품번 검색'; Hint='베어링 품번은 원본 엑셀 기준입니다.' }
 }
 $script:ribbonTools = [Collections.Generic.List[object]]::new()
 $ribbonSections = @(
@@ -1924,7 +1924,7 @@ function New-InventoryLookupPage([string]$kind,$entries) {
  $bearing = $kind -eq 'bearing'
  if ($bearing) {
   $filters = '<div class="filters" role="group" aria-label="장비 종류"><button type="button" data-category="motor" aria-pressed="true">모터 목록</button><button type="button" data-category="fan" aria-pressed="false">FAN 목록</button></div>'
-  $columns = '<th scope="col">설치 위치</th><th scope="col">베어링 품번</th><th scope="col">교체·수리 이력</th>'
+  $columns = '<th scope="col">설치 위치</th><th scope="col">베어링 품번</th>'
  } else {
   $filters = ''
   $columns = '<th scope="col">조업부서</th><th scope="col" class="quantity">수량</th><th scope="col">품번</th><th scope="col">규격</th><th scope="col">비고</th>'
@@ -1933,10 +1933,9 @@ function New-InventoryLookupPage([string]$kind,$entries) {
   $part = [Net.WebUtility]::HtmlEncode([string]$entry.partNumber)
   if ($bearing) {
    $location = [Net.WebUtility]::HtmlEncode([string]$entry.location)
-   $history = [Net.WebUtility]::HtmlEncode([string]$entry.history)
    $displayPart = if ($part) { $part } elseif ($entry.status -eq 'not-applicable') { '해당 없음' } else { '미기재' }
    $category = [Net.WebUtility]::HtmlEncode([string]$entry.category)
-   "<tr data-category=`"$category`"><td>$location</td><td class=`"number spec`">$displayPart</td><td>$history</td></tr>"
+   "<tr data-category=`"$category`"><td>$location</td><td class=`"number spec`">$displayPart</td></tr>"
    continue
   }
   $department = [Net.WebUtility]::HtmlEncode([string]$entry.department)
@@ -4960,7 +4959,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.26'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.27'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
