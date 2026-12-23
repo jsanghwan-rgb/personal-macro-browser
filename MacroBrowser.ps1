@@ -410,11 +410,13 @@ function New-ReportRibbonGroup([string]$name,[int]$x,[int]$width,[bool]$fixedRig
   $divider.BackColor = '#D3DFEE'
   $group.Controls.Add($divider)
  }
- $caption = New-Object Windows.Forms.Label
- $caption.Text = $name
- $caption.ForeColor = '#375778'
- $caption.SetBounds(8,4,$captionWidth,19)
- $group.Controls.Add($caption)
+ if ($captionWidth -gt 0) {
+  $caption = New-Object Windows.Forms.Label
+  $caption.Text = $name
+  $caption.ForeColor = '#375778'
+  $caption.SetBounds(8,4,$captionWidth,19)
+  $group.Controls.Add($caption)
+ }
  return $group
 }
 
@@ -893,7 +895,11 @@ $favoritesGroup = New-ReportRibbonGroup '즐겨찾기' 4 ($ribbonWidth-617) $fal
 $reportGroup = New-ReportRibbonGroup '일보' ($ribbonWidth-613) 123 $true
 $safetyGroup = New-ReportRibbonGroup '안전 문서' ($ribbonWidth-490) 184 $true
 $inputGroup = New-ReportRibbonGroup '자동 입력' ($ribbonWidth-306) 162 $true
-$settingsGroup = New-ReportRibbonGroup '관리' ($ribbonWidth-144) 140 $true -captionWidth 40
+$settingsGroup = New-ReportRibbonGroup '관리' ($ribbonWidth-144) 140 $true -captionWidth 0
+$inventoryCatalogs = @{
+ belt = @{ Title='벨트 조회'; File='Belt-Catalog.json'; Search='조업부서 · 규격 · 품번 검색'; Hint='수량은 원본의 조업부서별 수량입니다.' }
+ bearing = @{ Title='베어링 조회'; File='Bearing-Catalog.json'; Search='설치 위치 · 베어링 품번 검색'; Hint='품번은 엑셀의 교체·수리 이력에 적힌 값입니다.' }
+}
 $script:ribbonTools = [Collections.Generic.List[object]]::new()
 $ribbonSections = @(
  [pscustomobject]@{Id='reports'; Label='일보'; Panel=$reportGroup},
@@ -932,10 +938,12 @@ $settingsMenu.Items.Add('암호화 백업 가져오기').Add_Click({Import-Backu
 $settingsMenu.Items.Add('저장 경로 확인 또는 변경').Add_Click({Show-StorageSettings})
 $settingsMenu.Items.Add('리본 버튼 편집').Add_Click({Show-RibbonEditor})
 $settingsButton.Add_Click({$settingsMenu.Show($settingsButton,0,$settingsButton.Height)})
-$beltListButton = New-RibbonItem '벨트 목록' 0xE8FD $settingsGroup
-$beltListButton.SetBounds(49,1,86,22)
+$beltListButton = New-Button '벨트 목록' $settingsGroup 7 1 59 22 'White' '#29465C'
 $beltListButton.AccessibleDescription = '조업부서, 규격 또는 품번으로 벨트 검색'
-$beltListButton.Add_Click({ Show-BeltLookup })
+$beltListButton.Add_Click({ Show-InventoryLookup belt })
+$bearingListButton = New-Button '베어링 목록' $settingsGroup 69 1 66 22 'White' '#29465C'
+$bearingListButton.AccessibleDescription = '모터와 FAN의 설치 위치 및 베어링 품번 검색'
+$bearingListButton.Add_Click({ Show-InventoryLookup bearing })
 $lookupButton = New-RibbonItem '조회' 0xE721 $settingsGroup
 $lookupButton.SetBounds(73,24,62,26)
 $lookupButton.BackColor = '#D9E7FA'
@@ -945,8 +953,10 @@ $lookupMenu.Items.Add('JSA 빈칸 검사').Add_Click({Show-JsaBlankCheck})
 $lookupMenu.Items.Add('날짜별 문서 검색').Add_Click({Show-WorkDocumentSearch})
 $lookupMenu.Items.Add('부서 담당자 조회').Add_Click({Show-DepartmentLookup})
 $lookupMenu.Items.Add('담당자 연락처').Add_Click({Show-DepartmentLookup -PhoneBook})
-$lookupMenu.Items.Add('벨트 조회').Add_Click({Show-BeltLookup})
-$lookupMenu.Items.Add('벨트 목록 가져오기').Add_Click({Import-BeltCatalog})
+$lookupMenu.Items.Add('벨트 조회').Add_Click({Show-InventoryLookup belt})
+$lookupMenu.Items.Add('벨트 목록 가져오기').Add_Click({Import-InventoryCatalog belt})
+$lookupMenu.Items.Add('베어링 조회').Add_Click({Show-InventoryLookup bearing})
+$lookupMenu.Items.Add('베어링 목록 가져오기').Add_Click({Import-InventoryCatalog bearing})
 [void]$lookupMenu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
 $lookupMenu.Items.Add('다음 근무일 양식 준비').Add_Click({Show-WorkBundle})
 $lookupMenu.Items.Add('허가서 · JSA 나란히 보기 및 대조').Add_Click({Show-PermitJsaPanel})
@@ -1132,9 +1142,10 @@ $zoomDownButton = New-Button '−' $top 0 6 26 27
 $zoomResetButton = New-Button '100%' $top 0 6 46 27
 $zoomUpButton = New-Button '+' $top 0 6 26 27
 $displayButton = New-Button '…' $top 0 6 29 27
-$beltImportButton = New-Button '목록 가져오기' $top 0 6 112 27 '#D9E7FA' '#234C77'
-$beltImportButton.AccessibleName = '벨트 목록 가져오기'
-$beltImportButton.Add_Click({ Import-BeltCatalog })
+$inventoryImportButton = New-Button '목록 가져오기' $top 0 6 112 27 '#D9E7FA' '#234C77'
+$inventoryImportButton.Add_Click({
+ if ($script:activeWeb.Tag.LookupCatalog) { Import-InventoryCatalog $script:activeWeb.Tag.LookupCatalog }
+})
 $displayButton.AccessibleName = '화면 도구'
 $tooltips.SetToolTip($displayButton,'화면 도구 · 확대, 축소, 영역 캡처')
 $tooltips.SetToolTip($zoomResetButton,'현재 사이트 배율 초기화')
@@ -1155,8 +1166,8 @@ $displayButton.Add_Click({
 
 function Resize-NavigationRow {
  $wide = $top.ClientSize.Width -ge 1050
- $showBeltImport = $script:activeWeb -and $script:activeWeb.Tag.BeltLookup
- $beltImportButton.Visible = $showBeltImport
+ $showInventoryImport = $script:activeWeb -and $script:activeWeb.Tag.LookupCatalog
+ $inventoryImportButton.Visible = $showInventoryImport
  $inlineTools = @($zoomUpButton,$zoomResetButton,$zoomDownButton,$captureButton)
  foreach ($button in $inlineTools) { $button.Visible = $wide }
  $displayButton.Visible = !$wide
@@ -1164,7 +1175,7 @@ function Resize-NavigationRow {
  $actions = @($foldButton,$update,$lockButton)
  if ($wide) { $actions += $inlineTools } else { $actions += $displayButton }
  $actions += $go
- if ($showBeltImport) { $actions += $beltImportButton }
+ if ($showInventoryImport) { $actions += $inventoryImportButton }
  foreach ($button in $actions) {
   $right -= $button.Width
   $button.Left = $right
@@ -1736,8 +1747,8 @@ function Register-BrowserTab($view,[switch]$RememberLogin) {
   param($sender,$navigation)
   $current = Find-BrowserView $sender
   if (!$current -or $navigation.Cancel) { return }
-  if ($current.Tag.BeltLookup -and $navigation.Uri -match '^https?://') {
-   $current.Tag.BeltLookup = $false
+  if ($current.Tag.LookupCatalog -and $navigation.Uri -match '^https?://') {
+   $current.Tag.LookupCatalog = ''
    if ($current -eq $script:activeWeb) { Resize-NavigationRow }
   }
   $current.Tag.Loading = $true
@@ -1872,7 +1883,7 @@ function Initialize-BrowserTab($view,[switch]$RememberLogin,$webViewEnvironment 
  Register-BrowserTab $view -RememberLogin:$RememberLogin
 }
 
-function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest = $null,$WebViewEnvironment = $null,[string]$LocalHtml = '',[switch]$BeltLookup) {
+function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest = $null,$WebViewEnvironment = $null,[string]$LocalHtml = '',[string]$LookupCatalog = '') {
  if (!$newTabButton.Enabled) { return }
  if ($RememberLogin -and $url -and !(Test-LoginTabAddress $url)) { return }
  if (!$RememberLogin -and $url -and ([Uri]$url).Host -in @('chatgpt.com','chat.openai.com') -and (Test-GptProfilePage $url)) {
@@ -1886,7 +1897,7 @@ function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest 
  $browserCanvas.Controls.Add($view)
  try {
   Initialize-BrowserTab $view -RememberLogin:$RememberLogin -WebViewEnvironment $WebViewEnvironment
-  $view.Tag.BeltLookup = $BeltLookup.IsPresent
+  $view.Tag.LookupCatalog = $LookupCatalog
   if ($PopupRequest) { $PopupRequest.NewWindow = $view.CoreWebView2 }
   Set-ActiveWebView $view
   if ($PopupRequest) { return }
@@ -1908,14 +1919,31 @@ function Open-BrowserTab([string]$url = '',[switch]$RememberLogin,$PopupRequest 
  } finally { $newTabButton.Enabled = $true }
 }
 
-function New-BeltLookupPage($entries) {
+function New-InventoryLookupPage([string]$kind,$entries) {
+ $definition = $inventoryCatalogs[$kind]
+ $bearing = $kind -eq 'bearing'
+ if ($bearing) {
+  $filters = '<div class="filters" role="group" aria-label="장비 종류"><button type="button" data-category="motor" aria-pressed="true">모터 목록</button><button type="button" data-category="fan" aria-pressed="false">FAN 목록</button></div>'
+  $columns = '<th scope="col">설치 위치</th><th scope="col">베어링 품번</th><th scope="col">교체·수리 이력</th>'
+ } else {
+  $filters = ''
+  $columns = '<th scope="col">조업부서</th><th scope="col" class="quantity">수량</th><th scope="col">품번</th><th scope="col">규격</th><th scope="col">비고</th>'
+ }
  $rows = foreach ($entry in $entries) {
+  $part = [Net.WebUtility]::HtmlEncode([string]$entry.partNumber)
+  if ($bearing) {
+   $location = [Net.WebUtility]::HtmlEncode([string]$entry.location)
+   $history = [Net.WebUtility]::HtmlEncode([string]$entry.history)
+   $displayPart = if ($part) { $part } elseif ($entry.status -eq 'not-applicable') { '해당 없음' } else { '미기재' }
+   $category = [Net.WebUtility]::HtmlEncode([string]$entry.category)
+   "<tr data-category=`"$category`"><td>$location</td><td class=`"number spec`">$displayPart</td><td>$history</td></tr>"
+   continue
+  }
   $department = [Net.WebUtility]::HtmlEncode([string]$entry.department)
   $quantity = if ($entry.specification -eq '직결' -and $null -eq $entry.quantity) { '—' }
               elseif ($null -eq $entry.quantity) { '<span class="needs-check">확인 필요</span>' }
               else { [Net.WebUtility]::HtmlEncode([string]$entry.quantity) }
-  $part = if ([string]::IsNullOrWhiteSpace($entry.partNumber)) { '—' }
-          else { [Net.WebUtility]::HtmlEncode([string]$entry.partNumber) }
+  if (!$part) { $part = '—' }
   $spec = [Net.WebUtility]::HtmlEncode([string]$entry.specification)
   $note = [Net.WebUtility]::HtmlEncode([string]$entry.note)
   "<tr><td>$department</td><td class=`"quantity`">$quantity</td><td class=`"number`">$part</td><td class=`"number spec`">$spec</td><td>$note</td></tr>"
@@ -1924,59 +1952,81 @@ function New-BeltLookupPage($entries) {
 <!doctype html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>벨트 조회</title>
+<title>__TITLE__</title>
 <style>
 :root{font-family:"Malgun Gothic","Segoe UI",sans-serif;color:#182a38;background:#f3f6fa;color-scheme:light}
 *{box-sizing:border-box}body{margin:0}main{max-width:1120px;margin:auto;padding:clamp(16px,4vw,46px)}
 h1{font-size:clamp(25px,4vw,34px);margin:0 0 20px;letter-spacing:-.055em}
 label{display:block;margin:0 0 8px;font-weight:700}input{width:100%;font:inherit;color:inherit;padding:12px;border:1px solid #9eb4c4;border-radius:8px;background:#fff}
 input:focus-visible{outline:2px solid #1b6555;outline-offset:2px}.status{color:#405663;font-size:14px;margin:13px 0}
+.filters{display:flex;gap:8px;margin-bottom:18px}.filters button{font:inherit;color:#23435a;background:#fff;border:1px solid #9eb4c4;border-radius:8px;padding:8px 16px;cursor:pointer}.filters button[aria-pressed=true]{background:#175b4c;color:white;border-color:#175b4c}
 .result{overflow:auto;max-height:65vh;border:1px solid #d5e1e7;border-radius:10px;background:white}
 table{width:100%;min-width:580px;border-collapse:separate;border-spacing:0;font-size:14px;text-align:left}
 th,td{padding:11px 14px;border-bottom:1px solid #e5edf1}th{background:#e7eef4;color:#243f52;position:sticky;top:0;z-index:1}
 tbody tr:nth-child(even){background:#f7fafc}tbody tr:hover{background:#eaf5f1}
 .quantity{text-align:center;white-space:nowrap}.number{font-variant-numeric:tabular-nums;white-space:nowrap}
 .spec{color:#175b4c;font-weight:700}.needs-check{color:#884f18;font-weight:700}.hint{font-size:13px;color:#405663;margin:13px 0 0}
-</style></head><body><main>
-<h1>벨트 조회</h1>
-<label for="query">조업부서 · 규격 · 품번 검색</label>
-<input id="query" type="search" placeholder="조업부서명, 규격 또는 품번을 입력하세요" autocomplete="off" autofocus>
+</style></head><body data-catalog="__FILE__"><main>
+<h1>__TITLE__</h1>
+__FILTERS__
+<label for="query">__SEARCH__</label>
+<input id="query" type="search" autocomplete="off" autofocus>
 <p class="status" id="status" role="status" aria-live="polite"></p>
-<div class="result" tabindex="0" aria-label="벨트 조회 결과"><table>
-<thead><tr><th scope="col">조업부서</th><th scope="col" class="quantity">수량</th><th scope="col">품번</th><th scope="col">규격</th><th scope="col">비고</th></tr></thead>
-<tbody><!--BELT_ROWS--></tbody></table></div>
-<p class="hint">수량은 원본의 조업부서별 수량입니다.</p>
+<div class="result" tabindex="0" aria-label="__TITLE__ 결과"><table>
+<thead><tr>__COLUMNS__</tr></thead>
+<tbody>__ROWS__</tbody></table></div>
+<p class="hint">__HINT__</p>
 <script>
 const query = document.getElementById('query');
 const status = document.getElementById('status');
+const filters = Array.from(document.querySelectorAll('.filters button'));
+let category = filters[0]?.dataset.category;
 const normalize = text => text.normalize('NFKC').toLowerCase().replace(/[\s/,_.#\-‐‑–—]/g, '');
 const entries = Array.from(document.querySelectorAll('tbody tr'), row => ({
   row,
-  search: [0, 2, 3].map(index => normalize(row.cells[index].textContent)).join(' ')
+  category: row.dataset.category,
+  search: (filters.length ? [0, 1] : [0, 2, 3]).map(index => normalize(row.cells[index].textContent)).join(' ')
 }));
 function showMatches() {
   const terms = query.value.trim().split(/\s+/).map(normalize).filter(Boolean);
   let count = 0;
   for (const entry of entries) {
-    const match = terms.every(term => entry.search.includes(term));
+    const match = entry.category === category && terms.every(term => entry.search.includes(term));
     entry.row.hidden = !match;
     if (match) count++;
   }
-  status.textContent = !entries.length ? '브라우저 상단의 목록 가져오기를 눌러 Belt-Catalog.json을 선택해 주세요.' :
-    (count ? `${count}개 항목` : '일치하는 벨트가 없습니다.');
+  status.textContent = !entries.length ? `브라우저 상단의 목록 가져오기를 눌러 ${document.body.dataset.catalog}을 선택해 주세요.` :
+    (count ? `${count}개 항목` : '일치하는 항목이 없습니다.');
+}
+for (const filter of filters) {
+  filter.addEventListener('click', () => {
+    category = filter.dataset.category;
+    for (const button of filters) button.setAttribute('aria-pressed', String(button === filter));
+    showMatches();
+  });
 }
 query.addEventListener('input', showMatches);
 showMatches();
 </script></main></body></html>
 '@
- return $html.Replace('<!--BELT_ROWS-->',($rows -join [Environment]::NewLine))
+ $html = $html.Replace('__TITLE__',$definition.Title).Replace('__FILE__',$definition.File)
+ $html = $html.Replace('__SEARCH__',$definition.Search).Replace('__HINT__',$definition.Hint)
+ return $html.Replace('__FILTERS__',$filters).Replace('__COLUMNS__',$columns).Replace('__ROWS__',($rows -join [Environment]::NewLine))
 }
 
-function Read-BeltCatalog([string]$path) {
+function Read-InventoryCatalog([string]$kind,[string]$path) {
+ $definition = $inventoryCatalogs[$kind]
  $decoded = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
  $entries = @($decoded)
- if (!$entries.Count) { throw '파일에 벨트 목록이 없습니다.' }
+ if (!$entries.Count) { throw '파일에 목록이 없습니다.' }
  foreach ($entry in $entries) {
+  if ($kind -eq 'bearing') {
+   if ([string]::IsNullOrWhiteSpace($entry.location) -or $entry.category -cnotin @('motor','fan') -or
+       ($entry.partNumber -and $entry.partNumber -notmatch '^[A-Z0-9][A-Z0-9 /,.\-]*$')) {
+    throw ('베어링 목록 형식이 올바르지 않습니다. '+$definition.File+'을 선택해 주세요.')
+   }
+   continue
+  }
   $quantity = 0
   if ([string]::IsNullOrWhiteSpace($entry.department) -or [string]::IsNullOrWhiteSpace($entry.specification) -or
       ($entry.partNumber -and $entry.partNumber -notmatch '^\d+$') -or ($null -ne $entry.quantity -and
@@ -1987,7 +2037,7 @@ function Read-BeltCatalog([string]$path) {
  $entries
 }
 
-function Save-BeltCatalog([string]$path,$entries) {
+function Save-InventoryCatalog([string]$path,$entries) {
  [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
  $tempPath = $path+'.'+[Guid]::NewGuid().ToString('N')+'.tmp'
  try {
@@ -1998,53 +2048,59 @@ function Save-BeltCatalog([string]$path,$entries) {
  } finally { if ([IO.File]::Exists($tempPath)) { [IO.File]::Delete($tempPath) } }
 }
 
-function Get-BeltCatalog([string]$catalog) {
- if ([IO.File]::Exists($catalog)) { Read-BeltCatalog $catalog; return }
+function Get-InventoryCatalog([string]$kind) {
+ $definition = $inventoryCatalogs[$kind]
+ $catalog = Join-Path $root $definition.File.ToLowerInvariant()
+ if ([IO.File]::Exists($catalog)) { Read-InventoryCatalog $kind $catalog; return }
+ $fileStem = [IO.Path]::GetFileNameWithoutExtension($definition.File)
+ $downloadPattern = '^'+[regex]::Escape($fileStem)+'(?: \(\d+\))?\.json$'
  $downloads = foreach ($directory in (Get-PersonalDownloadDirectories)) {
-  Get-ChildItem -LiteralPath $directory -Filter 'Belt-Catalog*.json' -File -ErrorAction SilentlyContinue |
-   Where-Object { $_.Name -match '^Belt-Catalog(?: \(\d+\))?\.json$' }
+  Get-ChildItem -LiteralPath $directory -Filter ($fileStem+'*.json') -File -ErrorAction SilentlyContinue |
+   Where-Object { $_.Name -match $downloadPattern }
  }
  foreach ($file in ($downloads | Sort-Object LastWriteTimeUtc -Descending)) {
-  try { $entries = @(Read-BeltCatalog $file.FullName) } catch { continue }
-  Save-BeltCatalog $catalog $entries
+  try { $entries = @(Read-InventoryCatalog $kind $file.FullName) } catch { continue }
+  Save-InventoryCatalog $catalog $entries
   return $entries
  }
 }
 
-function Import-BeltCatalog {
+function Import-InventoryCatalog([string]$kind) {
+ $definition = $inventoryCatalogs[$kind]
  $picker = New-Object Windows.Forms.OpenFileDialog
  try {
-  $picker.Title = '벨트 목록 선택'
-  $picker.Filter = '벨트 목록 (*.json)|*.json'
+  $picker.Title = $definition.Title+' 목록 선택'
+  $picker.Filter = '목록 파일 (*.json)|*.json'
   $directories = @(Get-PersonalDownloadDirectories)
   if ($directories.Count) { $picker.InitialDirectory = $directories[0] }
   if ($picker.ShowDialog($form) -ne 'OK') { return }
-  $entries = @(Read-BeltCatalog $picker.FileName)
-  Save-BeltCatalog (Join-Path $root 'belt-catalog.json') $entries
-  Show-BeltLookup
- } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.GetBaseException().Message,'벨트 목록 가져오기') }
+  $entries = @(Read-InventoryCatalog $kind $picker.FileName)
+  Save-InventoryCatalog (Join-Path $root $definition.File.ToLowerInvariant()) $entries
+  Show-InventoryLookup $kind
+ } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.GetBaseException().Message,$definition.Title) }
  finally { $picker.Dispose() }
 }
 
-function Show-BeltLookup {
+function Show-InventoryLookup([string]$kind) {
+ $definition = $inventoryCatalogs[$kind]
  try {
-  $entries = @(Get-BeltCatalog (Join-Path $root 'belt-catalog.json'))
+  $entries = @(Get-InventoryCatalog $kind)
  } catch {
-  [void][Windows.Forms.MessageBox]::Show($form,'저장한 목록을 읽지 못했습니다. 목록 가져오기에서 다시 등록할 수 있습니다.','벨트 조회')
+  [void][Windows.Forms.MessageBox]::Show($form,'저장한 목록을 읽지 못했습니다. 목록 가져오기에서 다시 등록할 수 있습니다.',$definition.Title)
   $entries = @()
  }
  try {
-  $html = New-BeltLookupPage $entries
+  $html = New-InventoryLookupPage $kind $entries
   foreach ($tab in $tabs.Controls) {
    $view = $tab.Tag
-   if ($view.CoreWebView2 -and $view.Tag.BeltLookup) {
+   if ($view.CoreWebView2 -and $view.Tag.LookupCatalog -eq $kind) {
     Set-ActiveWebView $view
     $view.CoreWebView2.NavigateToString($html)
     return
    }
   }
-  Open-BrowserTab -LocalHtml $html -BeltLookup
- } catch { [void][Windows.Forms.MessageBox]::Show($form,'벨트 목록을 열 수 없습니다. '+$_.Exception.GetBaseException().Message,'벨트 조회') }
+  Open-BrowserTab -LocalHtml $html -LookupCatalog $kind
+ } catch { [void][Windows.Forms.MessageBox]::Show($form,'목록을 열 수 없습니다. '+$_.Exception.GetBaseException().Message,$definition.Title) }
 }
 
 function Close-BrowserTab($view) {
@@ -4887,7 +4943,7 @@ $homeButton.Add_Click({
  $script:gptPendingUrl = ''
  $view = $script:lastPrivateWeb
  if (!$view) { Open-BrowserTab; return }
- $view.Tag.BeltLookup = $false
+ $view.Tag.LookupCatalog = ''
  Set-ActiveWebView $view
  Set-BrowserPageViewport 'about:blank'
  if ($view.CoreWebView2) { $view.CoreWebView2.NavigateToString($script:homeHtml) }
@@ -4904,7 +4960,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.25'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.26'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
