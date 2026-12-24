@@ -902,6 +902,7 @@ foreach ($panel in @($favoritesGroup,$reportGroup,$safetyGroup,$inputGroup,$sett
 $inventoryCatalogs = @{
  belt = @{ Title='벨트 조회'; File='Belt-Catalog.json'; Search='조업부서 · 규격 · 품번 검색'; Hint='수량은 원본의 조업부서별 수량입니다.' }
  bearing = @{ Title='베어링 조회'; File='Bearing-Catalog.json'; Search='설치 위치 · 베어링 품번 검색'; Hint='베어링 품번은 원본 엑셀 기준입니다.' }
+ filter = @{ Title='필터 수량'; File='Filter-Catalog.json' }
 }
 $script:ribbonTools = [Collections.Generic.List[object]]::new()
 $ribbonSections = @(
@@ -946,6 +947,9 @@ $beltListButton.Add_Click({ Show-InventoryLookup belt })
 $bearingListButton = New-Button '베어링 목록' $settingsGroup 69 1 66 22 'White' '#29465C'
 $bearingListButton.AccessibleDescription = '모터와 FAN의 설치 위치 및 베어링 품번 검색'
 $bearingListButton.Add_Click({ Show-InventoryLookup bearing })
+$filterListButton = New-Button '필터 수량' $settingsGroup 138 1 80 22 'White' '#29465C'
+$filterListButton.AccessibleDescription = '부서별 큰필터 및 작은필터 수량 조회'
+$filterListButton.Add_Click({ Show-FilterCatalog })
 $lookupButton = New-Button '조회' $settingsGroup 44 24 34 26 '#D9E7FA' '#29465C'
 $tooltips.SetToolTip($lookupButton,'JSA 빈칸 검사, 문서 검색, 부서 담당자')
 $lookupMenu = New-Object Windows.Forms.ContextMenuStrip
@@ -957,6 +961,7 @@ $lookupMenu.Items.Add('벨트 조회').Add_Click({Show-InventoryLookup belt})
 $lookupMenu.Items.Add('벨트 목록 가져오기').Add_Click({Import-InventoryCatalog belt})
 $lookupMenu.Items.Add('베어링 조회').Add_Click({Show-InventoryLookup bearing})
 $lookupMenu.Items.Add('베어링 목록 가져오기').Add_Click({Import-InventoryCatalog bearing})
+$lookupMenu.Items.Add('필터 수량 조회').Add_Click({Show-FilterCatalog})
 [void]$lookupMenu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
 $lookupMenu.Items.Add('다음 근무일 양식 준비').Add_Click({Show-WorkBundle})
 $lookupMenu.Items.Add('허가서 · JSA 나란히 보기 및 대조').Add_Click({Show-PermitJsaPanel})
@@ -2015,47 +2020,53 @@ function Get-MaterialsRowLabels($entry,$previousEntry) {
  }
 }
 
-function Get-MaterialsPrintRange($grid) {
+function Get-SelectedGridPrintRange($grid,[switch]$GroupMaterialsRows) {
  $cells = @($grid.SelectedCells)
  if (!$cells.Count) { throw '인쇄할 셀 영역을 먼저 선택하세요.' }
- $rowRange = $cells | Measure-Object -Property RowIndex -Minimum -Maximum
- $columnRange = $cells | Measure-Object -Property ColumnIndex -Minimum -Maximum
- $indices = @([int]$columnRange.Minimum..[int]$columnRange.Maximum)
+ $selected = @{}
+ foreach ($cell in $cells) { $selected[('{0}:{1}' -f $cell.RowIndex,$cell.ColumnIndex)] = $true }
+ $indices = @($cells.ColumnIndex | Sort-Object -Unique)
  $columns = @(foreach ($index in $indices) { $grid.Columns[$index] })
- $previousEntry = $null
- $rows = @(for ($i=[int]$rowRange.Minimum; $i -le [int]$rowRange.Maximum; $i++) {
+ $previousEntries = @{}
+ $rows = @(foreach ($i in ($cells.RowIndex | Sort-Object -Unique)) {
   $row = $grid.Rows[$i]
   $entry = $row.Tag
-  $labels = Get-MaterialsRowLabels $entry $previousEntry
+  $selectedColumns = @{}
   $values = @(foreach ($index in $indices) {
+   if (!$selected.ContainsKey(('{0}:{1}' -f $i,$index))) { ''; continue }
    $field = $grid.Columns[$index].Name
+   $selectedColumns[$field] = $true
+   $labels = if ($GroupMaterialsRows -and $entry) { Get-MaterialsRowLabels $entry $previousEntries[$field] } else { @{} }
+   $previousEntries[$field] = $entry
    if ($labels.ContainsKey($field)) { [string]$labels[$field] }
    else { [string]$row.Cells[$index].FormattedValue }
   })
-  [pscustomobject]@{ Cells=$values; Entry=$entry }
-  $previousEntry = $entry
+  [pscustomobject]@{ Cells=$values; Entry=$entry; SelectedColumns=$selectedColumns }
  })
- [pscustomobject]@{ Columns=$columns; Rows=$rows }
+ [pscustomobject]@{ Columns=$columns; Rows=$rows; GroupMaterialsRows=$GroupMaterialsRows.IsPresent }
 }
 
-function Show-MaterialsPrintPreview($owner,$range,[string]$month) {
+function Show-SelectedGridPrintPreview($owner,$range,[string]$title,[switch]$PreviewFirst,[bool]$Landscape=$true) {
  $document = New-Object Drawing.Printing.PrintDocument
- $dialog = New-Object Windows.Forms.PrintDialog
+ $dialog = $null
  $preview = New-Object Windows.Forms.PrintPreviewDialog
  $font = New-Object Drawing.Font('Malgun Gothic',9)
  $heading = New-Object Drawing.Font('Malgun Gothic',15,[Drawing.FontStyle]::Bold)
  $style = New-Object Drawing.StringFormat
-  $nameStyle = New-Object Drawing.StringFormat
+ $nameStyle = New-Object Drawing.StringFormat
  $line = New-Object Drawing.Pen([Drawing.Color]::LightGray)
  try {
-  $document.DocumentName = '사급자재 관리대장 '+$month
-  $dialog.Document = $document
-  $dialog.UseEXDialog = $true
-  if ($dialog.ShowDialog($owner) -ne 'OK') { return }
+  $document.DocumentName = $title
+  if (!$PreviewFirst) {
+   $dialog = New-Object Windows.Forms.PrintDialog
+   $dialog.Document = $document
+   $dialog.UseEXDialog = $true
+   if ($dialog.ShowDialog($owner) -ne 'OK') { return }
+  }
   $paper = $document.PrinterSettings.PaperSizes | Where-Object Kind -eq 'A4' | Select-Object -First 1
-  if (!$paper) { throw '선택한 프린터에서 A4 용지를 사용할 수 없습니다.' }
+  if (!$paper) { throw 'A4 용지를 지원하는 프린터를 Windows 기본 프린터로 설정해 주세요.' }
   $document.DefaultPageSettings.PaperSize = $paper
-  $document.DefaultPageSettings.Landscape = $true
+  $document.DefaultPageSettings.Landscape = $Landscape
   $document.DefaultPageSettings.Margins = [Drawing.Printing.Margins]::new(32,32,32,32)
   $style.Trimming = [Drawing.StringTrimming]::EllipsisCharacter
   $nameStyle.Alignment = 'Center'
@@ -2068,7 +2079,7 @@ function Show-MaterialsPrintPreview($owner,$range,[string]$month) {
    param($sender,$eventArgs)
    $graphics = $eventArgs.Graphics
    $bounds = $eventArgs.MarginBounds
-   $graphics.DrawString(('사급자재 관리대장  '+$month),$heading,[Drawing.Brushes]::Black,[single]$bounds.Left,[single]$bounds.Top)
+   $graphics.DrawString($title,$heading,[Drawing.Brushes]::Black,[single]$bounds.Left,[single]$bounds.Top)
    $y = $bounds.Top + 37
    $widths = @(foreach ($col in $range.Columns) { [single]($bounds.Width*$col.Width/$columnWidth) })
    $x = [single]$bounds.Left
@@ -2086,11 +2097,11 @@ function Show-MaterialsPrintPreview($owner,$range,[string]$month) {
    while ($page.Next -lt $range.Rows.Count) {
     $row = $range.Rows[$page.Next]
     $cells = @($row.Cells)
-    if ($page.Next -eq $firstRow) {
+    if ($range.GroupMaterialsRows -and $page.Next -eq $firstRow) {
      $labels = Get-MaterialsRowLabels $row.Entry $null
      for ($i=0; $i -lt $range.Columns.Count; $i++) {
       $field = $range.Columns[$i].Name
-      if ($labels.ContainsKey($field)) { $cells[$i] = [string]$labels[$field] }
+      if ($row.SelectedColumns.ContainsKey($field) -and $labels.ContainsKey($field)) { $cells[$i] = [string]$labels[$field] }
      }
     }
     $height = 24
@@ -2115,12 +2126,12 @@ function Show-MaterialsPrintPreview($owner,$range,[string]$month) {
    $eventArgs.HasMorePages = $page.Next -lt $range.Rows.Count
   })
   $preview.Document = $document
-  $preview.Text = '사급자재 관리대장 A4 인쇄 미리보기'
+  $preview.Text = $title+' · A4 인쇄 미리보기'
   $preview.WindowState = 'Maximized'
   [void]$preview.ShowDialog($owner)
  } finally {
   $preview.Dispose()
-  $dialog.Dispose()
+  if ($dialog) { $dialog.Dispose() }
   $document.Dispose()
   $line.Dispose()
   $nameStyle.Dispose()
@@ -2623,13 +2634,21 @@ function Show-MaterialsLedger {
    }
   }
   $save.Add_Click({ [void](& $commit) })
+  $previewSelection = {
+   param([switch]$PreviewFirst)
+   if (!$grid.EndEdit()) { return }
+   try {
+    $range = Get-SelectedGridPrintRange $grid -GroupMaterialsRows
+    Show-SelectedGridPrintPreview $dialog $range ('사급자재 관리대장 '+$period.SelectedItem) -PreviewFirst:$PreviewFirst
+   } catch { [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.GetBaseException().Message,'A4 인쇄') }
+  }
   $dialog.Add_KeyDown({
    param($sender,$eventArgs)
-   if ($eventArgs.Modifiers -eq 'Control' -and $eventArgs.KeyCode -eq 'S') {
-    $eventArgs.Handled = $true
-    $eventArgs.SuppressKeyPress = $true
-    $save.PerformClick()
-   }
+   if ($eventArgs.Modifiers -ne 'Control' -or $eventArgs.KeyCode -notin @('S','P')) { return }
+   $eventArgs.Handled = $true
+   $eventArgs.SuppressKeyPress = $true
+   if ($eventArgs.KeyCode -eq 'P') { & $previewSelection -PreviewFirst }
+   else { $save.PerformClick() }
   })
   $export.Add_Click({
    if (!$grid.EndEdit()) { return }
@@ -2641,11 +2660,7 @@ function Show-MaterialsLedger {
     [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.GetBaseException().Message,'사급자재 엑셀 내보내기')
    }
   })
-  $print.Add_Click({
-   if (!$grid.EndEdit()) { return }
-   try { Show-MaterialsPrintPreview $dialog (Get-MaterialsPrintRange $grid) ([string]$period.SelectedItem) }
-   catch { [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.GetBaseException().Message,'A4 인쇄') }
-  })
+  $print.Add_Click({ & $previewSelection })
   $dialog.Add_FormClosing({
    param($sender,$eventArgs)
    if (!$grid.EndEdit()) { $eventArgs.Cancel=$true; return }
@@ -2664,6 +2679,82 @@ function Show-MaterialsLedger {
   if ($locked) { $mutex.ReleaseMutex() }
   $mutex.Dispose()
  }
+}
+
+function Show-FilterCatalog {
+ $dialog = New-WorkLookupDialog '필터 수량' 680 550
+ $dialog.MinimumSize = [Drawing.Size]::new(520,380)
+ $dialog.KeyPreview = $true
+ try {
+  $search = New-Object Windows.Forms.TextBox
+  $search.SetBounds(12,13,260,26)
+  $search.AccessibleName = '필터 부서·수량 검색'
+  $dialog.Controls.Add($search)
+  $print = New-Button 'A4 미리보기' $dialog 282 11 102 29 '#D9E7FA' '#234C77'
+  $tooltips.SetToolTip($print,'선택 영역 A4 미리보기 (Ctrl+P)')
+  $load = New-Button '목록 가져오기' $dialog 392 11 105 29
+  [void](New-WorkStatus $dialog 47 '수량 표기   [+] 큰필터+작은필터   [/] 큰필터/큰필터')
+  $status = New-WorkStatus $dialog 70 ''
+  $grid = New-WorkLookupGrid $dialog 96 442 @('번호','수량 (EA)','부서명')
+  $grid.MultiSelect = $true
+  $grid.SelectionMode = 'CellSelect'
+  $grid.AutoSizeRowsMode = 'AllCells'
+  $grid.Columns[0].Name = 'number'
+  $grid.Columns[0].FillWeight = 13
+  $grid.Columns[1].Name = 'quantity'
+  $grid.Columns[1].FillWeight = 27
+  $grid.Columns[2].Name = 'department'
+  $grid.Columns[2].FillWeight = 60
+  foreach ($index in @(0,1)) {
+   $grid.Columns[$index].DefaultCellStyle.Alignment = 'MiddleCenter'
+   $grid.Columns[$index].HeaderCell.Style.Alignment = 'MiddleCenter'
+  }
+  $grid.DefaultCellStyle.WrapMode = 'True'
+  $grid.AlternatingRowsDefaultCellStyle.BackColor = '#F1F5FA'
+
+  $state = @{ Rows=@() }
+  try { $state.Rows = @(Get-InventoryCatalog filter) }
+  catch { [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.GetBaseException().Message,'필터 수량') }
+  $render = {
+   $words = $search.Text.Trim() -split '\s+' | Where-Object { $_ }
+   $grid.SuspendLayout()
+   try {
+    $grid.Rows.Clear()
+    foreach ($item in $state.Rows) {
+     $text = '{0} {1} {2}' -f $item.number,$item.department,$item.quantity
+     $text = $text -replace '[#,.\s]',''
+     if (@($words | Where-Object { $text.IndexOf(($_ -replace '[#,.\s]',''),[StringComparison]::OrdinalIgnoreCase) -lt 0 }).Count) { continue }
+     [void]$grid.Rows.Add([object[]]@($item.number,$item.quantity,$item.department))
+    }
+    $grid.ClearSelection()
+   } finally { $grid.ResumeLayout() }
+   $status.Text = if (!$state.Rows.Count) { '목록 가져오기에서 Filter-Catalog.json을 선택하세요.' }
+                  else { '{0}개 부서  ·  인쇄할 셀을 선택한 뒤 Ctrl+P' -f $grid.Rows.Count }
+  }
+  $search.Add_TextChanged({ & $render })
+  $load.Add_Click({
+   try {
+    $entries = @(Select-InventoryCatalogFile filter $dialog)
+    if ($entries.Count) { $state.Rows = $entries; & $render }
+   } catch { [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.GetBaseException().Message,'필터 수량') }
+  })
+  $print.Add_Click({
+   try {
+    $range = Get-SelectedGridPrintRange $grid
+    Show-SelectedGridPrintPreview $dialog $range '부서별 필터 수량' -PreviewFirst -Landscape:$false
+   } catch { [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.GetBaseException().Message,'A4 인쇄') }
+  })
+  $dialog.Add_KeyDown({
+   param($sender,$e)
+   if ($e.Modifiers -eq 'Control' -and $e.KeyCode -eq 'P') {
+    $e.Handled = $true
+    $e.SuppressKeyPress = $true
+    $print.PerformClick()
+   }
+  })
+  & $render
+  [void]$dialog.ShowDialog($form)
+ } finally { $dialog.Dispose() }
 }
 
 function New-InventoryLookupPage([string]$kind,$entries) {
@@ -2765,7 +2856,16 @@ function Read-InventoryCatalog([string]$kind,[string]$path) {
  $decoded = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
  $entries = @($decoded)
  if (!$entries.Count) { throw '파일에 목록이 없습니다.' }
+ $filterNumbers = [Collections.Generic.HashSet[int]]::new()
  foreach ($entry in $entries) {
+  if ($kind -eq 'filter') {
+   $number = 0
+   if (![int]::TryParse([string]$entry.number,[ref]$number) -or $number -lt 1 -or !$filterNumbers.Add($number) -or
+       [string]::IsNullOrWhiteSpace($entry.department) -or [string]::IsNullOrWhiteSpace($entry.quantity)) {
+    throw '필터 수량 목록 형식이 올바르지 않습니다. Filter-Catalog.json을 선택하세요.'
+   }
+   continue
+  }
   if ($kind -eq 'bearing') {
    if ([string]::IsNullOrWhiteSpace($entry.location) -or $entry.category -cnotin @('motor','fan') -or
        ($entry.partNumber -and $entry.partNumber -notmatch '^[A-Z0-9][A-Z0-9 /,.\-]*$')) {
@@ -2811,7 +2911,7 @@ function Get-InventoryCatalog([string]$kind) {
  }
 }
 
-function Import-InventoryCatalog([string]$kind) {
+function Select-InventoryCatalogFile([string]$kind,$owner) {
  $definition = $inventoryCatalogs[$kind]
  $picker = New-Object Windows.Forms.OpenFileDialog
  try {
@@ -2819,12 +2919,18 @@ function Import-InventoryCatalog([string]$kind) {
   $picker.Filter = '목록 파일 (*.json)|*.json'
   $directories = @(Get-PersonalDownloadDirectories)
   if ($directories.Count) { $picker.InitialDirectory = $directories[0] }
-  if ($picker.ShowDialog($form) -ne 'OK') { return }
+  if ($picker.ShowDialog($owner) -ne 'OK') { return }
   $entries = @(Read-InventoryCatalog $kind $picker.FileName)
   Save-InventoryCatalog (Join-Path $root $definition.File.ToLowerInvariant()) $entries
-  Show-InventoryLookup $kind
- } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.GetBaseException().Message,$definition.Title) }
- finally { $picker.Dispose() }
+  $entries
+ } finally { $picker.Dispose() }
+}
+
+function Import-InventoryCatalog([string]$kind) {
+ try {
+  $entries = @(Select-InventoryCatalogFile $kind $form)
+  if ($entries.Count) { Show-InventoryLookup $kind }
+ } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.GetBaseException().Message,$inventoryCatalogs[$kind].Title) }
 }
 
 function Show-InventoryLookup([string]$kind) {
@@ -3501,10 +3607,10 @@ function Position-RibbonGroups {
  if ($script:positioningRibbon) { return }
  $script:positioningRibbon = $true
  try {
-  $catalogRow = @($beltListButton,$bearingListButton)
+  $catalogRow = @($beltListButton,$bearingListButton,$filterListButton)
   $actionRow = @($settingsButton,$lookupButton,$materialsButton)
   $buttons = $catalogRow + $actionRow
-  $minimumWidths = @(78,90,48,48,76)
+  $minimumWidths = @(78,90,82,48,48,76)
   $buttonHeight = 24
   for ($i=0; $i -lt $buttons.Count; $i++) {
    $button = $buttons[$i]
@@ -3512,15 +3618,15 @@ function Position-RibbonGroups {
    $button.Width = [Math]::Max($minimumWidths[$i],$preferred.Width+12)
    $buttonHeight = [Math]::Max($buttonHeight,$preferred.Height+2)
   }
-  $catalogWidth = 14 + ($catalogRow | Measure-Object -Property Width -Sum).Sum + 4
-  $actionWidth = 14 + ($actionRow | Measure-Object -Property Width -Sum).Sum + 8
+  $catalogWidth = 14 + ($catalogRow | Measure-Object -Property Width -Sum).Sum + 4*($catalogRow.Count-1)
+  $actionWidth = 14 + ($actionRow | Measure-Object -Property Width -Sum).Sum + 4*($actionRow.Count-1)
   $groupWidth = [Math]::Max($catalogWidth,$actionWidth)
   $otherWidth = ($script:ribbonLayoutPanels | Measure-Object -Property Width -Sum).Sum
   $right = $ribbon.ClientSize.Width-4
   $separateRow = $right -lt ($otherWidth+$groupWidth+105)
   $rowHeight = [Math]::Max(54,2*$buttonHeight+6)
   if ($separateRow) {
-   $singleWidth = 14 + ($buttons | Measure-Object -Property Width -Sum).Sum + 16
+   $singleWidth = 14 + ($buttons | Measure-Object -Property Width -Sum).Sum + 4*($buttons.Count-1)
    if ($singleWidth -le $right) {
     $groupWidth = $singleWidth
     $groupHeight = $buttonHeight+4
@@ -5763,7 +5869,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.32'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.33'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
