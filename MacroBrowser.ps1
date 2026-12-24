@@ -2045,6 +2045,7 @@ function Show-MaterialsPrintPreview($owner,$range,[string]$month) {
  $font = New-Object Drawing.Font('Malgun Gothic',9)
  $heading = New-Object Drawing.Font('Malgun Gothic',15,[Drawing.FontStyle]::Bold)
  $style = New-Object Drawing.StringFormat
+  $nameStyle = New-Object Drawing.StringFormat
  $line = New-Object Drawing.Pen([Drawing.Color]::LightGray)
  try {
   $document.DocumentName = '사급자재 관리대장 '+$month
@@ -2057,6 +2058,9 @@ function Show-MaterialsPrintPreview($owner,$range,[string]$month) {
   $document.DefaultPageSettings.Landscape = $true
   $document.DefaultPageSettings.Margins = [Drawing.Printing.Margins]::new(32,32,32,32)
   $style.Trimming = [Drawing.StringTrimming]::EllipsisCharacter
+  $nameStyle.Alignment = 'Center'
+  $nameStyle.LineAlignment = 'Center'
+  $nameStyle.Trimming = 'EllipsisCharacter'
   $columnWidth = ($range.Columns | Measure-Object -Property Width -Sum).Sum
   $page = @{ Next=0 }
   $document.Add_BeginPrint({ $page.Next = 0 })
@@ -2073,7 +2077,8 @@ function Show-MaterialsPrintPreview($owner,$range,[string]$month) {
     $graphics.FillRectangle([Drawing.Brushes]::WhiteSmoke,$x,[single]$y,$w,[single]25)
     $graphics.DrawRectangle($line,$x,[single]$y,$w,[single]25)
     $rect = [Drawing.RectangleF]::new($x+4,$y+3,$w-8,20)
-    $graphics.DrawString($range.Columns[$i].HeaderText,$font,[Drawing.Brushes]::Black,$rect,$style)
+    $cellStyle = if ($range.Columns[$i].Name -eq 'name') { $nameStyle } else { $style }
+    $graphics.DrawString($range.Columns[$i].HeaderText,$font,[Drawing.Brushes]::Black,$rect,$cellStyle)
     $x += $w
    }
    $y += 25
@@ -2100,7 +2105,8 @@ function Show-MaterialsPrintPreview($owner,$range,[string]$month) {
      $w = $widths[$i]
      $graphics.DrawRectangle($line,$x,[single]$y,$w,[single]$height)
      $rect = [Drawing.RectangleF]::new($x+4,$y+4,$w-8,$height-8)
-     $graphics.DrawString($cells[$i],$font,[Drawing.Brushes]::Black,$rect,$style)
+     $cellStyle = if ($range.Columns[$i].Name -eq 'name') { $nameStyle } else { $style }
+     $graphics.DrawString($cells[$i],$font,[Drawing.Brushes]::Black,$rect,$cellStyle)
      $x += $w
     }
     $y += $height
@@ -2117,9 +2123,307 @@ function Show-MaterialsPrintPreview($owner,$range,[string]$month) {
   $dialog.Dispose()
   $document.Dispose()
   $line.Dispose()
+  $nameStyle.Dispose()
   $style.Dispose()
   $heading.Dispose()
   $font.Dispose()
+ }
+}
+
+function Convert-MaterialsExcelText($value) {
+ return (([string]$value -replace '\s+',' ').Trim())
+}
+
+function Get-MaterialsTemplateLayout($values,[string]$year) {
+ $months = @{}
+ for ($col=4; $col -le $values.GetUpperBound(1)-6; $col+=7) {
+  $header = Convert-MaterialsExcelText $values[5,$col]
+  if ($header -match ('^'+$year+'년\s*(\d{1,2})월$') -and
+      (Convert-MaterialsExcelText $values[6,$col]) -eq '이월' -and
+      (Convert-MaterialsExcelText $values[6,($col+4)]) -eq '오더번호') {
+   $months[('{0}-{1:00}' -f $year,[int]$Matches[1])] = $col
+  }
+ }
+ if (!$months.Count) { throw ($year+'년 시트에서 원본 월별 양식을 찾을 수 없습니다.') }
+ $last = $values.GetUpperBound(0)
+ while ($last -gt 6 -and !$values[$last,1] -and !$values[$last,2] -and !$values[$last,3]) { $last-- }
+ $items = @{}
+ $totals = [Collections.Generic.List[object]]::new()
+ $category = ''
+ $categoryStart = 0
+ $current = $null
+ for ($row=7; $row -le $last; $row++) {
+  $name = Convert-MaterialsExcelText $values[$row,1]
+  $spec = Convert-MaterialsExcelText $values[$row,2]
+  $part = Convert-MaterialsExcelText $values[$row,3]
+  $partKey = $part -replace '\s',''
+  if ($partKey -eq '합계') {
+   if ($categoryStart) { $totals.Add([pscustomobject]@{ First=$categoryStart; Last=$row-1; Row=$row }) }
+   $categoryStart = 0
+   $current = $null
+   continue
+  }
+  if ($name) { $category = $name }
+  if ($spec -or $partKey) {
+   $key = if ($partKey) { $partKey } else { $category+'|'+$spec }
+   if ($items.ContainsKey($key)) { throw ($year+'년 원본에서 같은 품번이 중복됩니다. '+$key) }
+   if (!$categoryStart) { $categoryStart = $row }
+   $current = [pscustomobject]@{ First=$row; Last=$row; CategoryStart=$categoryStart }
+   $items[$key] = $current
+  } elseif ($current) {
+   $current.Last = $row
+  }
+ }
+ [pscustomobject]@{ Months=$months; Items=$items; Totals=$totals; Last=$last }
+}
+
+function Get-MaterialsExcelSlots($values,$itemLayout,[int]$column) {
+ $occupied = [Collections.Generic.List[int]]::new()
+ $free = [Collections.Generic.List[int]]::new()
+ for ($row=$itemLayout.First+1; $row -le $itemLayout.Last; $row++) {
+  $hasData = $false
+  foreach ($offset in @(0,1,2,4,5,6)) {
+   if ($null -ne $values[$row,($column+$offset)]) { $hasData = $true; break }
+  }
+  if ($hasData) { $occupied.Add($row) } else { $free.Add($row) }
+ }
+ $itemLayout.First
+ $occupied.ToArray()
+ $free.ToArray()
+}
+
+function Get-MaterialsExcelCellValue([string]$field,$oldValue,$newValue,[string]$month,[bool]$date1904) {
+ if ($field -in @('opening','received','used')) {
+  if (($null -eq $newValue -and $null -eq $oldValue) -or
+      ($null -ne $newValue -and $null -ne $oldValue -and [decimal]$newValue -eq [decimal]$oldValue)) { return }
+  return @{ Value=$(if ($null -ne $newValue) { [double]$newValue }) }
+ }
+ $desired = [string]$newValue
+ if ((Convert-MaterialsExcelText $oldValue) -ceq $desired) { return }
+ if ($field -eq 'date') {
+  $date = [datetime]::MinValue
+  if ([datetime]::TryParseExact($desired,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture,
+       [Globalization.DateTimeStyles]::None,[ref]$date)) {
+   $serial = $date.ToOADate()
+   if ($date1904) { $serial -= 1462 }
+   if ($oldValue -is [ValueType] -and [double]$oldValue -eq $serial) { return }
+   if ($oldValue -is [string]) {
+    try { if ((Convert-MaterialsDate $oldValue $month) -ceq $desired) { return } } catch {}
+   }
+   return @{ Value=[double]$serial; Date=$true }
+  }
+ }
+ return @{ Value=$(if ($desired) { "'"+$desired }) }
+}
+
+function Get-MaterialsExcelValues($sheet) {
+ $used = $sheet.UsedRange
+ $lastRow = $used.Row+$used.Rows.Count-1
+ $lastCol = $used.Column+$used.Columns.Count-1
+ $range = $sheet.Range($sheet.Cells.Item(1,1),$sheet.Cells.Item($lastRow,$lastCol))
+ return ,$range.Value2
+}
+
+function Add-MaterialsExcelSlots($sheet,$itemLayout,[int]$extra) {
+ $firstRow = [int]$itemLayout.First
+ $lastRow = [int]$itemLayout.Last
+ $categoryArea = $sheet.Cells.Item($firstRow,1).MergeArea
+ $categoryFirst = $categoryArea.Row
+ $categoryLast = $categoryFirst+$categoryArea.Rows.Count-1
+ $insertRow = if ($lastRow -gt $firstRow) { $lastRow } else { $lastRow+1 }
+ $insertEnd = $insertRow+$extra-1
+ [void]$sheet.Range(('A{0}:A{1}' -f $insertRow,$insertEnd)).EntireRow.Insert(-4121,0)
+ foreach ($column in 2..3) {
+  $anchor = $sheet.Cells.Item($firstRow,$column)
+  if ($anchor.MergeCells) { [void]$anchor.MergeArea.UnMerge() }
+  [void]$sheet.Range($anchor,$sheet.Cells.Item($lastRow+$extra,$column)).Merge()
+ }
+ if ($insertRow -eq $categoryLast+1) {
+  $anchor = $sheet.Cells.Item($categoryFirst,1)
+  if ($anchor.MergeCells) { [void]$anchor.MergeArea.UnMerge() }
+  [void]$sheet.Range($anchor,$sheet.Cells.Item($categoryLast+$extra,1)).Merge()
+ }
+}
+
+function Update-MaterialsExcelSheet($sheet,$monthGroups,[string]$year,[bool]$date1904,[switch]$newYear) {
+ $values = Get-MaterialsExcelValues $sheet
+ $layout = Get-MaterialsTemplateLayout $values $year
+ $groups = @{}
+ $needed = @{}
+ foreach ($monthGroup in $monthGroups) {
+  $month = [string]$monthGroup.Name
+  if (!$layout.Months.ContainsKey($month)) { throw ('원본 양식에 '+$month+' 열이 없습니다.') }
+  $groups[$month] = @($monthGroup.Group | Group-Object item)
+  foreach ($item in $groups[$month]) {
+   if (!$layout.Items.ContainsKey($item.Name)) { throw ('원본 양식에 품목을 찾을 수 없습니다. '+$item.Name) }
+   $needed[$item.Name] = [Math]::Max([int]$needed[$item.Name],$item.Count)
+  }
+ }
+ if ($newYear) {
+  foreach ($column in $layout.Months.Values) {
+   foreach ($item in $layout.Items.Values) {
+    [void]$sheet.Range($sheet.Cells.Item($item.First,$column),$sheet.Cells.Item($item.Last,$column+2)).ClearContents()
+    [void]$sheet.Range($sheet.Cells.Item($item.First,$column+4),$sheet.Cells.Item($item.Last,$column+6)).ClearContents()
+   }
+  }
+ }
+ $expanded = @{}
+ foreach ($key in ($needed.Keys | Sort-Object { $layout.Items[$_].First } -Descending)) {
+  $item = $layout.Items[$key]
+  $extra = $needed[$key]-($item.Last-$item.First+1)
+  if ($extra -gt 0) {
+   $expanded[$key] = $true
+   Add-MaterialsExcelSlots $sheet $item $extra
+  }
+ }
+ if ($expanded.Count -or $newYear) {
+  $values = Get-MaterialsExcelValues $sheet
+  $layout = Get-MaterialsTemplateLayout $values $year
+ }
+ $fields = @{ opening=0; received=1; used=2; order=4; date=5; note=6 }
+ foreach ($month in ($groups.Keys | Sort-Object)) {
+  $column = $layout.Months[$month]
+  $affectedTotals = @{}
+  foreach ($itemGroup in $groups[$month]) {
+   $item = $layout.Items[$itemGroup.Name]
+   $slots = @(Get-MaterialsExcelSlots $values $item $column)
+   $entries = $itemGroup.Group
+   if ($entries.Count -gt $slots.Count) { throw ('입출고 내역의 원본 위치를 만들 수 없습니다. '+$itemGroup.Name) }
+   for ($i=0; $i -lt $entries.Count; $i++) {
+    $entry = $entries[$i]
+    $row = $slots[$i]
+    foreach ($field in $fields.Keys) {
+     $col = $column+$fields[$field]
+     $oldValue = $values[$row,$col]
+     if (!$newYear -and $field -eq 'opening' -and $null -eq $oldValue -and $entry.primary -and
+         $null -eq $entry.received -and $null -eq $entry.used -and
+         $null -ne $values[$row,($column+3)] -and $null -ne $entry.opening -and
+         [decimal]$entry.opening -eq [decimal]$values[$row,($column+3)]) { continue }
+     $change = Get-MaterialsExcelCellValue $field $oldValue $entry.$field $month $date1904
+     if (!$change) { continue }
+     $cell = $sheet.Cells.Item($row,$col)
+     if ($null -eq $change.Value) {
+      [void]$cell.ClearContents()
+     } else {
+      if ($change.Date -and $cell.NumberFormat -in @('General','@')) { $cell.NumberFormat = 'yyyy-mm-dd' }
+      $cell.Value2 = $change.Value
+     }
+     if ($field -in @('opening','received','used') -and $entry.primary -and
+         !$expanded.ContainsKey($itemGroup.Name) -and $item.First -eq $item.Last) {
+      $stock = $sheet.Cells.Item($row,$column+3)
+      if (!$stock.HasFormula) { $stock.FormulaR1C1 = '=RC[-3]+RC[-2]-RC[-1]' }
+     }
+    }
+   }
+   if ($expanded.ContainsKey($itemGroup.Name)) {
+    $affectedTotals[$item.CategoryStart] = $true
+    $sumRange = 'R{0}C{{0}}:R{1}C{{0}}' -f $item.First,$item.Last
+    $formula = '=SUM('+($sumRange -f $column)+')+SUM('+($sumRange -f ($column+1))+')-SUM('+($sumRange -f ($column+2))+')'
+    $sheet.Cells.Item($item.First,$column+3).FormulaR1C1 = $formula
+   }
+  }
+  foreach ($total in $layout.Totals) {
+   if (!$affectedTotals.ContainsKey($total.First)) { continue }
+   for ($offset=0; $offset -lt 3; $offset++) {
+    $col = $column+$offset
+    $sheet.Cells.Item($total.Row,$col).FormulaR1C1 = ('=SUM(R{0}C{2}:R{1}C{2})' -f $total.First,$total.Last,$col)
+   }
+   $sheet.Cells.Item($total.Row,$column+3).FormulaR1C1 = '=RC[-3]+RC[-2]-RC[-1]'
+  }
+ }
+ $nameColumn = $sheet.Range(('A7:A'+$layout.Last))
+ $nameColumn.HorizontalAlignment = -4108
+ $nameColumn.VerticalAlignment = -4108
+}
+
+function Export-MaterialsWorkbook($owner,$records,[string]$month,$status) {
+ $ErrorActionPreference = 'Stop'
+ $savedTemplate = Join-Path $root 'MaterialsTemplate.xlsx'
+ $template = $savedTemplate
+ if (![IO.File]::Exists($template)) {
+  $picker = New-Object Windows.Forms.OpenFileDialog
+  try {
+   $picker.Title = '원본 사급자재 관리대장 선택'
+   $picker.Filter = '원본 Excel 관리대장 (*.xlsx)|*.xlsx'
+   $directories = @(Get-PersonalDownloadDirectories)
+   if ($directories.Count) { $picker.InitialDirectory = $directories[0] }
+   if ($picker.ShowDialog($owner) -ne 'OK') { return }
+   $template = $picker.FileName
+  } finally { $picker.Dispose() }
+ }
+ $picker = New-Object Windows.Forms.SaveFileDialog
+ try {
+  $picker.Title = '사급자재 관리대장 엑셀 사본 저장'
+  $picker.Filter = 'Excel 통합 문서 (*.xlsx)|*.xlsx'
+  $picker.FileName = '사급자재 관리대장 '+$month+'.xlsx'
+  if ($picker.ShowDialog($owner) -ne 'OK') { return }
+  $destination = $picker.FileName
+ } finally { $picker.Dispose() }
+ if ($destination -ieq $template -or $destination -ieq $savedTemplate) {
+  throw '원본 양식과 다른 파일 이름을 선택하세요.'
+ }
+ $status.Text = '원본 엑셀 양식에 반영하고 있습니다.'
+  [void]$owner.Update()
+ $stage = Join-Path ([IO.Path]::GetDirectoryName($destination)) ('.pmb-'+[Guid]::NewGuid().ToString('N')+'.xlsx')
+ $excel = $null
+ $book = $null
+ try {
+  [IO.File]::Copy($template,$stage,$false)
+  [IO.File]::SetAttributes($stage,[IO.FileAttributes]::Normal)
+  try { $excel = New-Object -ComObject Excel.Application }
+  catch { throw '엑셀로 내보내려면 Windows용 Microsoft Excel이 설치되어 있어야 합니다.' }
+  $excel.DisplayAlerts = $false
+  $excel.ScreenUpdating = $false
+  $excel.EnableEvents = $false
+  $excel.AutomationSecurity = 3
+  $book = $excel.Workbooks.Open($stage,0,$false)
+  if ($book.ReadOnly) { throw '엑셀 사본을 편집할 수 없습니다. 저장 위치를 확인하세요.' }
+  $excel.Calculation = -4135
+  $sheets = @{}
+  foreach ($sheet in $book.Worksheets) {
+   if ([string]$sheet.Name -match '^20\d{2}$') { $sheets[[string]$sheet.Name] = $sheet }
+  }
+  $originalLatest = $sheets.Keys | Sort-Object | Select-Object -Last 1
+  if (!$originalLatest) { throw '원본 파일에서 연도별 사급자재 시트를 찾을 수 없습니다.' }
+  foreach ($yearGroup in ($records | Group-Object { $_.month.Substring(0,4) })) {
+   $year = [string]$yearGroup.Name
+   $sheet = $sheets[$year]
+   $newYear = !$sheet -and $year -gt $originalLatest
+   if ($newYear) {
+    $lastSheet = $book.Worksheets.Item($book.Worksheets.Count)
+    [void]$sheets[$originalLatest].Copy([Type]::Missing,$lastSheet)
+    $sheet = $book.Worksheets.Item($book.Worksheets.Count)
+    $sheet.Name = $year
+    $sheet.Cells.Item(2,1).Value2 = ($year+'. 사급자재 관리대장')
+    for ($i=1; $i -le 12; $i++) {
+     $sheet.Cells.Item(5,(4+($i-1)*7)).Value2 = ('{0}년 {1}월' -f $year,$i)
+    }
+    $sheets[$year] = $sheet
+   }
+   if (!$sheet) { throw ('원본 파일에 '+$year+'년 시트가 없습니다.') }
+   Update-MaterialsExcelSheet $sheet @($yearGroup.Group | Group-Object month) $year ([bool]$book.Date1904) -newYear:$newYear
+  }
+  if ($sheets[$month.Substring(0,4)]) { [void]$sheets[$month.Substring(0,4)].Activate() }
+  $excel.Calculation = -4105
+  [void]$excel.Calculate()
+  [void]$book.Save()
+  [void]$book.Close($false)
+  [void][Runtime.InteropServices.Marshal]::ReleaseComObject($book)
+  $book = $null
+  if ([IO.File]::Exists($destination)) { [IO.File]::Replace($stage,$destination,[NullString]::Value) }
+  else { [IO.File]::Move($stage,$destination) }
+  if (![IO.File]::Exists($savedTemplate)) {
+   try { [IO.File]::Copy($template,$savedTemplate,$false) } catch {}
+  }
+  return $destination
+ } finally {
+  if ($book) {
+   try { $book.Close($false) } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($book) }
+  }
+  if ($excel) {
+   try { $excel.Quit() } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($excel) }
+  }
+  if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
  }
 }
 
@@ -2145,12 +2449,13 @@ function Show-MaterialsLedger {
   $period = New-WorkCombo $dialog 12 12 105 '조회 월'
   $searchBox = New-Object Windows.Forms.TextBox
   $searchBox.AccessibleName = '품명·규격·품번·오더 검색'
-  $searchBox.SetBounds(125,13,220,26)
+  $searchBox.SetBounds(125,13,145,26)
   $dialog.Controls.Add($searchBox)
-  $nextMonth = New-Button '다음 달 추가' $dialog 355 11 92 29
-  $add = New-Button '내역 추가' $dialog 452 11 74 29
-  $save = New-Button '저장' $dialog 531 11 57 29 '#D9E7FA' '#234C77'
-  $print = New-Button 'A4 인쇄' $dialog 593 11 78 29
+  $nextMonth = New-Button '다음 달 추가' $dialog 277 11 90 29
+  $add = New-Button '내역 추가' $dialog 372 11 72 29
+  $save = New-Button '저장' $dialog 449 11 52 29 '#D9E7FA' '#234C77'
+  $print = New-Button 'A4 인쇄' $dialog 506 11 70 29
+  $export = New-Button '엑셀로 내보내기' $dialog 581 11 109 29 '#D9E7FA' '#234C77'
   $status = New-WorkStatus $dialog 47 ''
   $headers = @('품명','품목마스터','품번','이월','입고','사용','재고','오더번호','작업일자','비고')
   $fields = @('name','spec','part','opening','received','used','stock','order','date','note')
@@ -2167,6 +2472,8 @@ function Show-MaterialsLedger {
    $grid.Columns[$i].ReadOnly = $fields[$i] -in @('name','spec','part','stock')
   }
   $grid.AlternatingRowsDefaultCellStyle.BackColor = '#F1F5FA'
+  $grid.Columns['name'].DefaultCellStyle.Alignment = 'MiddleCenter'
+  $grid.Columns['name'].HeaderCell.Style.Alignment = 'MiddleCenter'
   foreach ($index in 3..6) { $grid.Columns[$index].DefaultCellStyle.Alignment = 'MiddleRight' }
   $grid.Add_CellPainting({
    param($sender,$e)
@@ -2191,12 +2498,18 @@ function Show-MaterialsLedger {
    try {
     $grid.Rows.Clear()
     $previousEntry = $null
+    $groupStart = 0
     foreach ($entry in $monthRows) {
      $text = ($entry.name,$entry.spec,$entry.part,$entry.order -join ' ')
      if (@($terms | Where-Object { $text.IndexOf($_,[StringComparison]::OrdinalIgnoreCase) -lt 0 }).Count) { continue }
      $labels = Get-MaterialsRowLabels $entry $previousEntry
+     if ($labels.name -and $previousEntry) {
+      $middle = [int][Math]::Floor(($groupStart+$grid.Rows.Count-1)/2)
+      $grid.Rows[$middle].Cells['name'].Value = $previousEntry.name
+      $groupStart = $grid.Rows.Count
+     }
      $stock = if ($entry.primary) { $state.Balances[$entry.item] }
-     $index = $grid.Rows.Add([object[]]@($labels.name,$labels.spec,$labels.part,$entry.opening,$entry.received,
+     $index = $grid.Rows.Add([object[]]@('',$labels.spec,$labels.part,$entry.opening,$entry.received,
           $entry.used,$stock,$entry.order,$entry.date,$entry.note))
      $grid.Rows[$index].Tag = $entry
      $grid.Rows[$index].Cells['name'].Style.BackColor = '#E7EFF8'
@@ -2205,6 +2518,10 @@ function Show-MaterialsLedger {
      $grid.Rows[$index].Cells['part'].ToolTipText = $entry.part
      if (!$entry.primary) { $grid.Rows[$index].Cells['opening'].ReadOnly = $true }
      $previousEntry = $entry
+    }
+    if ($previousEntry) {
+     $middle = [int][Math]::Floor(($groupStart+$grid.Rows.Count-1)/2)
+     $grid.Rows[$middle].Cells['name'].Value = $previousEntry.name
     }
     $grid.ClearSelection()
    } finally { $grid.ResumeLayout() }
@@ -2304,6 +2621,16 @@ function Show-MaterialsLedger {
    }
   }
   $save.Add_Click({ [void](& $commit) })
+  $export.Add_Click({
+   if (!$grid.EndEdit()) { return }
+   try {
+    $exported = Export-MaterialsWorkbook $dialog $state.Records.ToArray() ([string]$period.SelectedItem) $status
+    if ($exported) { $status.Text = '엑셀 사본을 저장했습니다.  '+$exported }
+   } catch {
+    $status.Text = '엑셀로 저장하지 못했습니다.'
+    [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.GetBaseException().Message,'사급자재 엑셀 내보내기')
+   }
+  })
   $print.Add_Click({
    if (!$grid.EndEdit()) { return }
    try { Show-MaterialsPrintPreview $dialog (Get-MaterialsPrintRange $grid) ([string]$period.SelectedItem) }
@@ -5426,7 +5753,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.30'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.31'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
