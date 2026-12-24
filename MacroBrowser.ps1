@@ -2681,9 +2681,30 @@ function Show-MaterialsLedger {
  }
 }
 
+function Convert-FilterQuantity([string]$quantity) {
+ $lines = @(foreach ($line in ($quantity -split '\r?\n')) {
+  $original = $line.Trim()
+  if (!$original) { continue }
+  $normalized = $original.Normalize([Text.NormalizationForm]::FormKC)
+  if ($normalized -match '^([0-9]+)\s*\+\s*([0-9]+)$') {
+   [pscustomobject]@{ Large=$Matches[1]; Small=$Matches[2]; Unspecified='' }
+  } elseif ($normalized -match '^([0-9]+)\s*/\s*([0-9]+)$') {
+   [pscustomobject]@{ Large=($Matches[1]+'/'+$Matches[2]); Small=''; Unspecified='' }
+  } else {
+   [pscustomobject]@{ Large=''; Small=''; Unspecified=$original }
+  }
+ })
+ $columns = @{}
+ foreach ($name in @('Large','Small','Unspecified')) {
+  $parts = @($lines | ForEach-Object { $_.$name })
+  $columns[$name] = if ($parts -join '') { $parts -join [Environment]::NewLine } else { '' }
+ }
+ return $columns
+}
+
 function Show-FilterCatalog {
- $dialog = New-WorkLookupDialog '필터 수량' 680 550
- $dialog.MinimumSize = [Drawing.Size]::new(520,380)
+ $dialog = New-WorkLookupDialog '필터 수량' 820 550
+ $dialog.MinimumSize = [Drawing.Size]::new(640,380)
  $dialog.KeyPreview = $true
  try {
   $search = New-Object Windows.Forms.TextBox
@@ -2693,19 +2714,19 @@ function Show-FilterCatalog {
   $print = New-Button 'A4 미리보기' $dialog 282 11 102 29 '#D9E7FA' '#234C77'
   $tooltips.SetToolTip($print,'선택 영역 A4 미리보기 (Ctrl+P)')
   $load = New-Button '목록 가져오기' $dialog 392 11 105 29
-  [void](New-WorkStatus $dialog 47 '수량 표기   [+] 큰필터+작은필터   [/] 큰필터/큰필터')
+  [void](New-WorkStatus $dialog 47 '단위 EA  ·  크기 미기재는 원본에서 크기를 구분하지 않은 수량입니다.')
   $status = New-WorkStatus $dialog 70 ''
-  $grid = New-WorkLookupGrid $dialog 96 442 @('번호','수량 (EA)','부서명')
+  $grid = New-WorkLookupGrid $dialog 96 442 @('번호','부서명','큰필터','작은필터','크기 미기재')
   $grid.MultiSelect = $true
   $grid.SelectionMode = 'CellSelect'
   $grid.AutoSizeRowsMode = 'AllCells'
-  $grid.Columns[0].Name = 'number'
-  $grid.Columns[0].FillWeight = 13
-  $grid.Columns[1].Name = 'quantity'
-  $grid.Columns[1].FillWeight = 27
-  $grid.Columns[2].Name = 'department'
-  $grid.Columns[2].FillWeight = 60
-  foreach ($index in @(0,1)) {
+  $names = @('number','department','large','small','unspecified')
+  $weights = @(8,47,14,14,17)
+  for ($i=0; $i -lt $names.Count; $i++) {
+   $grid.Columns[$i].Name = $names[$i]
+   $grid.Columns[$i].FillWeight = $weights[$i]
+  }
+  foreach ($index in @(0,2,3,4)) {
    $grid.Columns[$index].DefaultCellStyle.Alignment = 'MiddleCenter'
    $grid.Columns[$index].HeaderCell.Style.Alignment = 'MiddleCenter'
   }
@@ -2724,7 +2745,8 @@ function Show-FilterCatalog {
      $text = '{0} {1} {2}' -f $item.number,$item.department,$item.quantity
      $text = $text -replace '[#,.\s]',''
      if (@($words | Where-Object { $text.IndexOf(($_ -replace '[#,.\s]',''),[StringComparison]::OrdinalIgnoreCase) -lt 0 }).Count) { continue }
-     [void]$grid.Rows.Add([object[]]@($item.number,$item.quantity,$item.department))
+     $quantity = Convert-FilterQuantity $item.quantity
+     [void]$grid.Rows.Add([object[]]@($item.number,$item.department,$quantity.Large,$quantity.Small,$quantity.Unspecified))
     }
     $grid.ClearSelection()
    } finally { $grid.ResumeLayout() }
@@ -5869,7 +5891,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.33'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.34'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
