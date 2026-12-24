@@ -2443,6 +2443,7 @@ function Show-MaterialsLedger {
  $mutex = [Threading.Mutex]::new($false,'Local\PersonalMacroBrowser.MaterialsLedger')
  $locked = $false
  $dialog = $null
+ $printerMenu = $null
  try {
   try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
   if (!$locked) { throw '다른 브라우저 창에서 사급자재 관리대장이 열려 있습니다.' }
@@ -2461,13 +2462,14 @@ function Show-MaterialsLedger {
   $period = New-WorkCombo $dialog 12 12 105 '조회 월'
   $searchBox = New-Object Windows.Forms.TextBox
   $searchBox.AccessibleName = '품명·규격·품번·오더 검색'
-  $searchBox.SetBounds(125,13,145,26)
+  $searchBox.SetBounds(125,13,120,26)
   $dialog.Controls.Add($searchBox)
-  $nextMonth = New-Button '다음 달 추가' $dialog 277 11 90 29
-  $add = New-Button '내역 추가' $dialog 372 11 72 29
-  $save = New-Button '저장' $dialog 449 11 52 29 '#D9E7FA' '#234C77'
+  $nextMonth = New-Button '다음 달 추가' $dialog 252 11 90 29
+  $add = New-Button '내역 추가' $dialog 347 11 72 29
+  $save = New-Button '저장' $dialog 424 11 52 29 '#D9E7FA' '#234C77'
   $tooltips.SetToolTip($save,'관리대장 저장 (Ctrl+S)')
-  $print = New-Button 'A4 인쇄' $dialog 506 11 70 29
+  $previewButton = New-Button 'A4 미리보기' $dialog 481 11 95 29 '#D9E7FA' '#234C77'
+  $tooltips.SetToolTip($previewButton,'선택 영역 미리보기 (Ctrl+P) · 우클릭으로 프린터 선택')
   $export = New-Button '엑셀로 내보내기' $dialog 581 11 109 29 '#D9E7FA' '#234C77'
   $status = New-WorkStatus $dialog 47 ''
   $headers = @('품명','품목마스터','품번','이월','입고','사용','재고','오더번호','작업일자','비고')
@@ -2538,7 +2540,7 @@ function Show-MaterialsLedger {
     }
     $grid.ClearSelection()
    } finally { $grid.ResumeLayout() }
-   $status.Text = ('{0}  ·  {1}줄  ·  셀을 드래그해 선택한 영역을 A4로 인쇄할 수 있습니다.' -f $month,$grid.Rows.Count)
+   $status.Text = ('{0}  ·  {1}줄  ·  셀을 선택한 뒤 A4 미리보기 또는 Ctrl+P' -f $month,$grid.Rows.Count)
    if ($state.Dirty) { $status.Text += '  ·  저장 전' }
   }
 
@@ -2642,12 +2644,16 @@ function Show-MaterialsLedger {
     Show-SelectedGridPrintPreview $dialog $range ('사급자재 관리대장 '+$period.SelectedItem) -PreviewFirst:$PreviewFirst
    } catch { [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.GetBaseException().Message,'A4 인쇄') }
   }
+  $previewButton.Add_Click({ & $previewSelection -PreviewFirst })
+  $printerMenu = New-Object Windows.Forms.ContextMenuStrip
+  $printerMenu.Items.Add('프린터 선택 후 인쇄').Add_Click({ & $previewSelection })
+  $previewButton.ContextMenuStrip = $printerMenu
   $dialog.Add_KeyDown({
    param($sender,$eventArgs)
    if ($eventArgs.Modifiers -ne 'Control' -or $eventArgs.KeyCode -notin @('S','P')) { return }
    $eventArgs.Handled = $true
    $eventArgs.SuppressKeyPress = $true
-   if ($eventArgs.KeyCode -eq 'P') { & $previewSelection -PreviewFirst }
+   if ($eventArgs.KeyCode -eq 'P') { $previewButton.PerformClick() }
    else { $save.PerformClick() }
   })
   $export.Add_Click({
@@ -2660,7 +2666,6 @@ function Show-MaterialsLedger {
     [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.GetBaseException().Message,'사급자재 엑셀 내보내기')
    }
   })
-  $print.Add_Click({ & $previewSelection })
   $dialog.Add_FormClosing({
    param($sender,$eventArgs)
    if (!$grid.EndEdit()) { $eventArgs.Cancel=$true; return }
@@ -2676,6 +2681,7 @@ function Show-MaterialsLedger {
   [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.GetBaseException().Message,'사급자재 관리대장')
  } finally {
   if ($dialog) { $dialog.Dispose() }
+  if ($printerMenu) { $printerMenu.Dispose() }
   if ($locked) { $mutex.ReleaseMutex() }
   $mutex.Dispose()
  }
@@ -5889,7 +5895,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.35'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.36'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
