@@ -896,6 +896,9 @@ $reportGroup = New-ReportRibbonGroup '일보' ($ribbonWidth-613) 123 $true
 $safetyGroup = New-ReportRibbonGroup '안전 문서' ($ribbonWidth-490) 184 $true
 $inputGroup = New-ReportRibbonGroup '자동 입력' ($ribbonWidth-306) 162 $true
 $settingsGroup = New-ReportRibbonGroup '관리' ($ribbonWidth-144) 140 $true -captionWidth 0
+foreach ($panel in @($favoritesGroup,$reportGroup,$safetyGroup,$inputGroup,$settingsGroup)) {
+ $panel.Anchor = 'Top,Left'
+}
 $inventoryCatalogs = @{
  belt = @{ Title='벨트 조회'; File='Belt-Catalog.json'; Search='조업부서 · 규격 · 품번 검색'; Hint='수량은 원본의 조업부서별 수량입니다.' }
  bearing = @{ Title='베어링 조회'; File='Bearing-Catalog.json'; Search='설치 위치 · 베어링 품번 검색'; Hint='베어링 품번은 원본 엑셀 기준입니다.' }
@@ -2002,6 +2005,16 @@ function Find-MaterialsLedgerFile($owner) {
  } finally { $picker.Dispose() }
 }
 
+function Get-MaterialsRowLabels($entry,$previousEntry) {
+ $newCategory = !$previousEntry -or $previousEntry.name -ne $entry.name
+ $newItem = $newCategory -or $previousEntry.item -ne $entry.item
+ @{
+  name = if ($newCategory) { $entry.name } else { '' }
+  spec = if ($newItem) { $entry.spec } else { '' }
+  part = if ($newItem) { $entry.part } else { '' }
+ }
+}
+
 function Get-MaterialsPrintRange($grid) {
  $cells = @($grid.SelectedCells)
  if (!$cells.Count) { throw '인쇄할 셀 영역을 먼저 선택하세요.' }
@@ -2009,9 +2022,18 @@ function Get-MaterialsPrintRange($grid) {
  $columnRange = $cells | Measure-Object -Property ColumnIndex -Minimum -Maximum
  $indices = @([int]$columnRange.Minimum..[int]$columnRange.Maximum)
  $columns = @(foreach ($index in $indices) { $grid.Columns[$index] })
+ $previousEntry = $null
  $rows = @(for ($i=[int]$rowRange.Minimum; $i -le [int]$rowRange.Maximum; $i++) {
-  $values = @(foreach ($index in $indices) { [string]$grid.Rows[$i].Cells[$index].FormattedValue })
-  [pscustomobject]@{ Cells=$values }
+  $row = $grid.Rows[$i]
+  $entry = $row.Tag
+  $labels = Get-MaterialsRowLabels $entry $previousEntry
+  $values = @(foreach ($index in $indices) {
+   $field = $grid.Columns[$index].Name
+   if ($labels.ContainsKey($field)) { [string]$labels[$field] }
+   else { [string]$row.Cells[$index].FormattedValue }
+  })
+  [pscustomobject]@{ Cells=$values; Entry=$entry }
+  $previousEntry = $entry
  })
  [pscustomobject]@{ Columns=$columns; Rows=$rows }
 }
@@ -2055,8 +2077,17 @@ function Show-MaterialsPrintPreview($owner,$range,[string]$month) {
     $x += $w
    }
    $y += 25
+   $firstRow = $page.Next
    while ($page.Next -lt $range.Rows.Count) {
-    $cells = $range.Rows[$page.Next].Cells
+    $row = $range.Rows[$page.Next]
+    $cells = @($row.Cells)
+    if ($page.Next -eq $firstRow) {
+     $labels = Get-MaterialsRowLabels $row.Entry $null
+     for ($i=0; $i -lt $range.Columns.Count; $i++) {
+      $field = $range.Columns[$i].Name
+      if ($labels.ContainsKey($field)) { $cells[$i] = [string]$labels[$field] }
+     }
+    }
     $height = 24
     for ($i=0; $i -lt $widths.Count; $i++) {
      $measured = $graphics.MeasureString($cells[$i],$font,[int]($widths[$i]-8))
@@ -2121,9 +2152,9 @@ function Show-MaterialsLedger {
   $save = New-Button '저장' $dialog 531 11 57 29 '#D9E7FA' '#234C77'
   $print = New-Button 'A4 인쇄' $dialog 593 11 78 29
   $status = New-WorkStatus $dialog 47 ''
-  $headers = @('품명','품목마스터','품번','이월','입고','사용','재고','작업일자','오더번호','비고')
-  $fields = @('name','spec','part','opening','received','used','stock','date','order','note')
-  $widths = @(114,174,106,66,66,66,69,118,135,160)
+  $headers = @('품명','품목마스터','품번','이월','입고','사용','재고','오더번호','작업일자','비고')
+  $fields = @('name','spec','part','opening','received','used','stock','order','date','note')
+  $widths = @(140,174,106,66,66,66,69,135,118,160)
   $grid = New-WorkLookupGrid $dialog 77 557 $headers
   $grid.ReadOnly = $false
   $grid.MultiSelect = $true
@@ -2137,6 +2168,19 @@ function Show-MaterialsLedger {
   }
   $grid.AlternatingRowsDefaultCellStyle.BackColor = '#F1F5FA'
   foreach ($index in 3..6) { $grid.Columns[$index].DefaultCellStyle.Alignment = 'MiddleRight' }
+  $grid.Add_CellPainting({
+   param($sender,$e)
+   if ($e.RowIndex -lt 0 -or $e.ColumnIndex -lt 0 -or $e.ColumnIndex -gt 2) { return }
+   $entry = $grid.Rows[$e.RowIndex].Tag
+   if (!$entry) { return }
+   $field = if ($e.ColumnIndex -eq 0) { 'name' } else { 'item' }
+   if ($e.RowIndex -gt 0 -and $grid.Rows[$e.RowIndex-1].Tag.$field -eq $entry.$field) {
+    $e.AdvancedBorderStyle.Top = 'None'
+   }
+   if ($e.RowIndex+1 -lt $grid.Rows.Count -and $grid.Rows[$e.RowIndex+1].Tag.$field -eq $entry.$field) {
+    $e.AdvancedBorderStyle.Bottom = 'None'
+   }
+  })
 
   $render = {
    $month = [string]$period.SelectedItem
@@ -2146,14 +2190,21 @@ function Show-MaterialsLedger {
    $grid.SuspendLayout()
    try {
     $grid.Rows.Clear()
+    $previousEntry = $null
     foreach ($entry in $monthRows) {
      $text = ($entry.name,$entry.spec,$entry.part,$entry.order -join ' ')
      if (@($terms | Where-Object { $text.IndexOf($_,[StringComparison]::OrdinalIgnoreCase) -lt 0 }).Count) { continue }
+     $labels = Get-MaterialsRowLabels $entry $previousEntry
      $stock = if ($entry.primary) { $state.Balances[$entry.item] }
-     $index = $grid.Rows.Add([object[]]@($entry.name,$entry.spec,$entry.part,$entry.opening,$entry.received,
-          $entry.used,$stock,$entry.date,$entry.order,$entry.note))
+     $index = $grid.Rows.Add([object[]]@($labels.name,$labels.spec,$labels.part,$entry.opening,$entry.received,
+          $entry.used,$stock,$entry.order,$entry.date,$entry.note))
      $grid.Rows[$index].Tag = $entry
+     $grid.Rows[$index].Cells['name'].Style.BackColor = '#E7EFF8'
+     $grid.Rows[$index].Cells['name'].ToolTipText = $entry.name
+     $grid.Rows[$index].Cells['spec'].ToolTipText = $entry.spec
+     $grid.Rows[$index].Cells['part'].ToolTipText = $entry.part
      if (!$entry.primary) { $grid.Rows[$index].Cells['opening'].ReadOnly = $true }
+     $previousEntry = $entry
     }
     $grid.ClearSelection()
    } finally { $grid.ResumeLayout() }
@@ -3109,13 +3160,70 @@ function Get-RibbonEditorRows($stored) {
  }
 }
 
+function Position-RibbonGroups {
+ if ($script:positioningRibbon) { return }
+ $script:positioningRibbon = $true
+ try {
+  $catalogRow = @($beltListButton,$bearingListButton)
+  $actionRow = @($settingsButton,$lookupButton,$materialsButton)
+  $buttons = $catalogRow + $actionRow
+  $minimumWidths = @(78,90,48,48,76)
+  $buttonHeight = 24
+  for ($i=0; $i -lt $buttons.Count; $i++) {
+   $button = $buttons[$i]
+   $preferred = $button.GetPreferredSize([Drawing.Size]::Empty)
+   $button.Width = [Math]::Max($minimumWidths[$i],$preferred.Width+12)
+   $buttonHeight = [Math]::Max($buttonHeight,$preferred.Height+2)
+  }
+  $catalogWidth = 14 + ($catalogRow | Measure-Object -Property Width -Sum).Sum + 4
+  $actionWidth = 14 + ($actionRow | Measure-Object -Property Width -Sum).Sum + 8
+  $groupWidth = [Math]::Max($catalogWidth,$actionWidth)
+  $otherWidth = ($script:ribbonLayoutPanels | Measure-Object -Property Width -Sum).Sum
+  $right = $ribbon.ClientSize.Width-4
+  $separateRow = $right -lt ($otherWidth+$groupWidth+105)
+  $rowHeight = [Math]::Max(54,2*$buttonHeight+6)
+  if ($separateRow) {
+   $singleWidth = 14 + ($buttons | Measure-Object -Property Width -Sum).Sum + 16
+   if ($singleWidth -le $right) {
+    $groupWidth = $singleWidth
+    $groupHeight = $buttonHeight+4
+    $rows = ,$buttons
+   } else {
+    $groupHeight = $rowHeight
+    $rows = @($catalogRow,$actionRow)
+   }
+   $settingsGroup.SetBounds(($right-$groupWidth),54,$groupWidth,$groupHeight)
+   $ribbon.Height = 54+$groupHeight
+  } else {
+   $right -= $groupWidth
+   $settingsGroup.SetBounds($right,0,$groupWidth,$rowHeight)
+   $ribbon.Height = $rowHeight
+   $rows = @($catalogRow,$actionRow)
+  }
+  $y = 2
+  foreach ($row in $rows) {
+   $x = 7
+   foreach ($button in $row) {
+    $button.SetBounds($x,$y,$button.Width,$buttonHeight)
+    $x += $button.Width+4
+   }
+   $y += $buttonHeight+2
+  }
+  for ($i=$script:ribbonLayoutPanels.Count-1; $i -ge 0; $i--) {
+   $panel = $script:ribbonLayoutPanels[$i]
+   $right -= $panel.Width
+   $panel.Left = $right
+  }
+  $favoritesGroup.Width = [Math]::Max(45,$right-$favoritesGroup.Left)
+ } finally { $script:positioningRibbon = $false }
+}
+
 function Apply-RibbonSettings($stored) {
  $sections = @(Get-RibbonEditorRows $stored | Sort-Object Order)
  foreach ($menuItem in @($hiddenRibbonMenu.DropDownItems)) { $menuItem.Dispose() }
  $hiddenRibbonMenu.DropDownItems.Clear()
- $right = $settingsGroup.Left
- for ($idx=$sections.Count-1;$idx -ge 0;$idx--) {
-  $section = $sections[$idx]
+ $panels = [Collections.Generic.List[object]]::new()
+ foreach ($section in $sections) {
   $x = 7
   foreach ($row in $section.Rows) {
    $tool = $row.Tool
@@ -3132,11 +3240,11 @@ function Apply-RibbonSettings($stored) {
   $section.Panel.Visible = $x -gt 7
   if ($x -gt 7) {
    $section.Panel.Width = [Math]::Max(90,$x+3)
-   $right -= $section.Panel.Width
-   $section.Panel.Left = $right
+   $panels.Add($section.Panel)
   }
  }
- $favoritesGroup.Width = [Math]::Max(45,$right-$favoritesGroup.Left)
+ $script:ribbonLayoutPanels = $panels.ToArray()
+ Position-RibbonGroups
  $hiddenRibbonMenu.Visible = $hiddenRibbonMenu.DropDownItems.Count -gt 0
 }
 
@@ -5318,7 +5426,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.29'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.30'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
@@ -5379,7 +5487,10 @@ Render-Favorites;Render-Phrases
 [Microsoft.Web.WebView2.Core.CoreWebView2Environment]::SetLoaderDllFolderPath($deps)
 $form.WindowState='Maximized'
 [void]$form.Handle
-try { Apply-RibbonSettings (Load-Json (Join-Path $root 'ribbon-layout.vault') $null) } catch {}
+$ribbonLayout = @()
+try { $ribbonLayout = Load-Json (Join-Path $root 'ribbon-layout.vault') $null } catch {}
+Apply-RibbonSettings $ribbonLayout
+$ribbon.Add_SizeChanged({ Position-RibbonGroups })
 Initialize-BrowserTab $web
 Set-ActiveWebView $web
 $web.CoreWebView2.NavigateToString($script:homeHtml)
