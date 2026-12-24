@@ -2446,6 +2446,7 @@ function Show-MaterialsLedger {
   $dialog = New-WorkLookupDialog '사급자재 관리대장' 1110 650
   $dialog.MinimumSize = [Drawing.Size]::new(710,450)
   $dialog.WindowState = 'Maximized'
+  $dialog.KeyPreview = $true
   $period = New-WorkCombo $dialog 12 12 105 '조회 월'
   $searchBox = New-Object Windows.Forms.TextBox
   $searchBox.AccessibleName = '품명·규격·품번·오더 검색'
@@ -2454,6 +2455,7 @@ function Show-MaterialsLedger {
   $nextMonth = New-Button '다음 달 추가' $dialog 277 11 90 29
   $add = New-Button '내역 추가' $dialog 372 11 72 29
   $save = New-Button '저장' $dialog 449 11 52 29 '#D9E7FA' '#234C77'
+  $tooltips.SetToolTip($save,'관리대장 저장 (Ctrl+S)')
   $print = New-Button 'A4 인쇄' $dialog 506 11 70 29
   $export = New-Button '엑셀로 내보내기' $dialog 581 11 109 29 '#D9E7FA' '#234C77'
   $status = New-WorkStatus $dialog 47 ''
@@ -2621,6 +2623,14 @@ function Show-MaterialsLedger {
    }
   }
   $save.Add_Click({ [void](& $commit) })
+  $dialog.Add_KeyDown({
+   param($sender,$eventArgs)
+   if ($eventArgs.Modifiers -eq 'Control' -and $eventArgs.KeyCode -eq 'S') {
+    $eventArgs.Handled = $true
+    $eventArgs.SuppressKeyPress = $true
+    $save.PerformClick()
+   }
+  })
   $export.Add_Click({
    if (!$grid.EndEdit()) { return }
    try {
@@ -5753,7 +5763,7 @@ function Check-Update {
   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
   $headers=@{'Cache-Control'='no-cache'}
   $m=Invoke-RestMethod "$baseUrl/update.json" -Headers $headers -TimeoutSec 10
-  if([version]$m.version -le [version]'2.7.31'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
+  if([version]$m.version -le [version]'2.7.32'){$tooltips.SetToolTip($update,'이미 최신 버전입니다');return}
   if ($m.appSha -notmatch '^[0-9a-f]{64}$' -or $m.homeSha -notmatch '^[0-9a-f]{64}$') { throw '업데이트 정보의 파일 검증값이 올바르지 않습니다.' }
   $files=@(
    [pscustomobject]@{Name='MacroBrowser.ps1'; Path=$appPath; Hash=$m.appSha}
